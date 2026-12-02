@@ -127,9 +127,9 @@ CLASSROOMS = [
 # Default Exam Configuration
 # ─────────────────────────────────────────────────────────────────────────────
 DEFAULT_CONFIG = {
-    "session_name":   "Fall 2024",
-    "start_date":     "2024-12-01",
-    "end_date":       "2024-12-15",
+    "session_name":   "Academic Session 2026",
+    "start_date":     "2026-05-04",
+    "end_date":       "2026-05-18",
     "start_time":     "08:00",
     "end_time":       "18:00",
     "slot_duration":  120,

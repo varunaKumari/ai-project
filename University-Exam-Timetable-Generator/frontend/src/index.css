@@ -13,3 +13,25 @@ body {
   background-color: #f8fafc;
   color: #1e293b;
 }
+
+/* Clean Print Timetable Styles */
+@media print {
+  body {
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+  }
+  aside,
+  header,
+  footer,
+  .no-print {
+    display: none !important;
+  }
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+    overflow: visible !important;
+  }
+  .print-container {
+    margin-left: 0 !important;
+  }
+}

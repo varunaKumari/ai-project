@@ -132,7 +132,7 @@ class ClassroomResponse(ClassroomBase):
 # ExamConfiguration
 # ─────────────────────────────────────────────────────────────────────────────
 class ExamConfigBase(BaseModel):
-    session_name:   str = Field(default="Fall 2024", max_length=100)
+    session_name:   str = Field(default="Academic Session 2026", max_length=100)
     start_date:     str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
     end_date:       str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
     start_time:     str = Field(default="08:00", pattern=r"^\d{2}:\d{2}$")

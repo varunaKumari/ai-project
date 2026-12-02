@@ -6,6 +6,16 @@ Initialises FastAPI, registers all Phase-3 routers, and configures CORS.
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.config import (
+    ACADEMIC_PROJECT,
+    ACADEMIC_SESSION,
+    PROJECT_NAME,
+    REGION,
+    TIMEZONE_NAME,
+    UNIVERSITY_NAME,
+    UNIVERSITY_SHORT_NAME,
+    ist_now,
+)
 from app.routes import health, students, subjects, classrooms, configuration, timetable, sample_data
 from app.database import Base, engine
 
@@ -15,12 +25,26 @@ from app.database import Base, engine
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
-    title="University Exam Timetable Generator",
-    description="CSP-based exam timetable generator API",
-    version="3.0.0",
+    title=f"{PROJECT_NAME} — {UNIVERSITY_SHORT_NAME}",
+    description=f"{ACADEMIC_PROJECT} for {UNIVERSITY_NAME} (Academic Session {ACADEMIC_SESSION}, {TIMEZONE_NAME})",
+    version="2026.1.0",
     docs_url="/docs",
     redoc_url="/redoc",
 )
+
+
+@app.get("/api/info", tags=["Health"], summary="University and system metadata")
+def get_system_info():
+    return {
+        "university_name":       UNIVERSITY_NAME,
+        "university_short_name": UNIVERSITY_SHORT_NAME,
+        "region":                REGION,
+        "timezone":              TIMEZONE_NAME,
+        "academic_session":      ACADEMIC_SESSION,
+        "project_name":          PROJECT_NAME,
+        "academic_project":      ACADEMIC_PROJECT,
+        "current_time_ist":      ist_now().strftime("%d-%m-%Y %H:%M IST"),
+    }
 
 # ---------------------------------------------------------------------------
 # CORS – allow the Vite dev server on port 5173
