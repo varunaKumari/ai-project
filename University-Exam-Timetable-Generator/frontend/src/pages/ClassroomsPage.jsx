@@ -1,239 +1,368 @@
-import { useState } from 'react'
-import { Plus, Edit, Trash2, Building2, Users, CheckCircle, XCircle, X, Loader2, AlertCircle } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { Plus, Edit, Trash2, Building2 } from 'lucide-react'
 import { useApi } from '../hooks/useApi'
-import { getClassrooms, createClassroom, updateClassroom, deleteClassroom, toggleAvailability } from '../api/client'
+import {
+  getClassrooms, createClassroom, updateClassroom, deleteClassroom, toggleAvailability, getSubjects,
+} from '../api/client'
+import {
+  Button, Card, CardHeader, Badge, Input, Select, Dialog, ConfirmDialog,
+  Alert, TableContainer, Th, Td, EmptyState, PageSkeleton,
+} from '../components/ui'
 
-const TYPE_COLORS = {
-  'Exam Hall':    'bg-indigo-100 text-indigo-700',
-  'Classroom':    'bg-cyan-100 text-cyan-700',
-  'Computer Lab': 'bg-violet-100 text-violet-700',
-  'Seminar Hall': 'bg-amber-100 text-amber-700',
-  'Laboratory':   'bg-emerald-100 text-emerald-700',
+const ROOM_TYPES = ['Exam Hall', 'Classroom', 'Computer Lab', 'Seminar Hall', 'Laboratory']
+const EMPTY = {
+  room_number: '',
+  building: '',
+  capacity: 60,
+  availability: true,
+  room_type: 'Classroom',
+  facilities: '',
 }
 
-const EMPTY = { room_number: '', building: '', capacity: 50, availability: true, room_type: 'Classroom', facilities: '' }
-
-function ClassroomModal({ initial, onClose, onSave }) {
+function ClassroomFormDialog({ initial, onClose, onSave }) {
   const isEdit = !!initial
   const [form, setForm]     = useState(initial ?? EMPTY)
+  const [errors, setErrors] = useState({})
+  const [apiErr, setApiErr] = useState('')
   const [saving, setSaving] = useState(false)
-  const [err, setErr]       = useState('')
-  const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
+
+  const set = (k, v) => {
+    setForm(f => ({ ...f, [k]: v }))
+    if (errors[k]) setErrors(e => ({ ...e, [k]: '' }))
+  }
+
+  const validate = () => {
+    const next = {}
+    if (!form.room_number.trim()) next.room_number = 'Enter room number.'
+    if (!form.building.trim()) next.building = 'Enter building name.'
+    if (Number(form.capacity) < 1 || Number(form.capacity) > 2000) next.capacity = 'Capacity must be 1–2000.'
+    setErrors(next)
+    return Object.keys(next).length === 0
+  }
 
   const handleSubmit = async (e) => {
-    e.preventDefault(); setSaving(true); setErr('')
-    try { await onSave(form); onClose() }
-    catch (e) { setErr(e.message) }
-    finally { setSaving(false) }
+    e.preventDefault()
+    if (!validate()) return
+    setSaving(true); setApiErr('')
+    try {
+      await onSave({ ...form, capacity: Number(form.capacity) })
+      onClose()
+    } catch (err) {
+      setApiErr(err.message)
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
-    <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md">
-        <div className="flex items-center justify-between p-5 border-b border-slate-100">
-          <h2 className="font-bold text-slate-800">{isEdit ? 'Edit Classroom' : 'Add Classroom'}</h2>
-          <button onClick={onClose} className="p-1.5 hover:bg-slate-100 rounded-lg"><X size={18}/></button>
+    <Dialog
+      open
+      title={isEdit ? 'Edit Classroom' : 'Add Classroom'}
+      description={isEdit ? `Editing ${initial.room_number}` : 'Register an examination hall or classroom with seating capacity.'}
+      onClose={onClose}
+      maxWidth="max-w-md"
+    >
+      <form onSubmit={handleSubmit} className="p-5 space-y-4" noValidate>
+        {apiErr && <Alert tone="error">{apiErr}</Alert>}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <Input
+            label="Room Number"
+            required
+            disabled={isEdit}
+            value={form.room_number}
+            error={errors.room_number}
+            onChange={e => set('room_number', e.target.value)}
+            placeholder="e.g. LH-101"
+          />
+          <Input
+            label="Seating Capacity"
+            type="number"
+            min={1}
+            max={2000}
+            required
+            value={form.capacity}
+            error={errors.capacity}
+            onChange={e => set('capacity', e.target.value)}
+          />
         </div>
-        <form onSubmit={handleSubmit} className="p-5 space-y-3">
-          {err && <p className="text-xs text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">{err}</p>}
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="text-xs font-semibold text-slate-600 block mb-1">Room Number</label>
-              <input required value={form.room_number} onChange={e => set('room_number', e.target.value)}
-                className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-            </div>
-            <div>
-              <label className="text-xs font-semibold text-slate-600 block mb-1">Capacity</label>
-              <input type="number" min={1} required value={form.capacity} onChange={e => set('capacity', +e.target.value)}
-                className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-            </div>
-          </div>
-          <div>
-            <label className="text-xs font-semibold text-slate-600 block mb-1">Building</label>
-            <input required value={form.building} onChange={e => set('building', e.target.value)}
-              className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-          </div>
-          <div>
-            <label className="text-xs font-semibold text-slate-600 block mb-1">Room Type</label>
-            <select value={form.room_type} onChange={e => set('room_type', e.target.value)}
-              className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white">
-              {Object.keys(TYPE_COLORS).map(t => <option key={t}>{t}</option>)}
-            </select>
-          </div>
-          <div>
-            <label className="text-xs font-semibold text-slate-600 block mb-1">Facilities (comma-separated)</label>
-            <input value={form.facilities} onChange={e => set('facilities', e.target.value)} placeholder="AC, Projector, WiFi"
-              className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-          </div>
-          <label className="flex items-center gap-3 cursor-pointer">
-            <input type="checkbox" checked={form.availability} onChange={e => set('availability', e.target.checked)} className="w-4 h-4 accent-indigo-600"/>
-            <span className="text-sm font-medium text-slate-700">Available for exams</span>
-          </label>
-          <div className="flex gap-3 pt-2">
-            <button type="button" onClick={onClose}
-              className="flex-1 py-2.5 border border-slate-200 text-slate-600 text-sm font-semibold rounded-lg hover:bg-slate-50">Cancel</button>
-            <button type="submit" disabled={saving}
-              className="flex-1 py-2.5 bg-indigo-600 text-white text-sm font-semibold rounded-lg hover:bg-indigo-700 disabled:bg-slate-300 flex items-center justify-center gap-2">
-              {saving && <Loader2 size={14} className="animate-spin"/>}
-              {isEdit ? 'Save Changes' : 'Add Classroom'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+
+        <Input
+          label="Building"
+          required
+          value={form.building}
+          error={errors.building}
+          onChange={e => set('building', e.target.value)}
+          placeholder="e.g. Academic Block"
+        />
+
+        <Select
+          label="Room Type"
+          value={form.room_type ?? 'Classroom'}
+          onChange={e => set('room_type', e.target.value)}
+        >
+          {ROOM_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+        </Select>
+
+        <Input
+          label="Facilities"
+          value={form.facilities ?? ''}
+          onChange={e => set('facilities', e.target.value)}
+          placeholder="AC, CCTV, Projector"
+          hint="Comma-separated list of facilities."
+        />
+
+        <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer pt-1">
+          <input
+            type="checkbox"
+            checked={form.availability}
+            onChange={e => set('availability', e.target.checked)}
+            className="w-4 h-4 accent-blue-950 rounded"
+          />
+          <span>Available for examination scheduling</span>
+        </label>
+
+        <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+          <Button variant="secondary" onClick={onClose} disabled={saving}>Cancel</Button>
+          <Button type="submit" loading={saving}>
+            {isEdit ? 'Save Changes' : 'Add Classroom'}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
   )
 }
 
 export default function ClassroomsPage() {
   const { data: classrooms, loading, error, refetch } = useApi(getClassrooms)
-  const [filter, setFilter]   = useState('All')
-  const [modal, setModal]     = useState(null)
-  const [deleting, setDeleting] = useState(null)
-  const [toggling, setToggling] = useState(null)
+  const { data: subjects } = useApi(getSubjects)
 
-  const list = classrooms ?? []
-  const types = ['All', ...new Set(list.map(c => c.room_type).filter(Boolean))]
-  const filtered = list.filter(c => filter === 'All' || c.room_type === filter)
+  const [typeFilter, setTypeFilter] = useState('All')
+  const [formModal,  setFormModal]  = useState(null)
+  const [deleteItem, setDeleteItem] = useState(null)
+  const [deleting,   setDeleting]   = useState(false)
+  const [toggling,   setToggling]   = useState(null)
+  const [notice,     setNotice]     = useState(null)
+
+  const list = useMemo(() => classrooms ?? [], [classrooms])
+  const subjList = useMemo(() => subjects ?? [], [subjects])
+  const types = useMemo(() => ['All', ...new Set(list.map(c => c.room_type).filter(Boolean))], [list])
+  const filtered = useMemo(
+    () => list.filter(c => typeFilter === 'All' || c.room_type === typeFilter),
+    [list, typeFilter]
+  )
+
+  // Capacity diagnostics against subject enrollments
+  const maxAvailableCap = useMemo(() => {
+    const avail = list.filter(c => c.availability)
+    return avail.length ? Math.max(...avail.map(c => c.capacity)) : 0
+  }, [list])
+  const minSubjEnrollment = useMemo(
+    () => (subjList.length ? Math.min(...subjList.map(s => s.enrolled_students)) : 0),
+    [subjList]
+  )
+  const unservedSubjects = useMemo(
+    () => subjList.filter(s => s.enrolled_students > maxAvailableCap),
+    [subjList, maxAvailableCap]
+  )
 
   const handleSave = async (form) => {
-    if (modal === 'add') await createClassroom(form)
-    else await updateClassroom(modal.id, form)
+    if (formModal === 'add') {
+      await createClassroom(form)
+      setNotice({ tone: 'success', text: `Classroom ${form.room_number} added.` })
+    } else {
+      await updateClassroom(formModal.id, form)
+      setNotice({ tone: 'success', text: `Classroom ${formModal.room_number} updated.` })
+    }
     await refetch()
   }
 
-  const handleDelete = async (id) => {
-    if (!window.confirm('Delete this classroom?')) return
-    setDeleting(id)
-    try { await deleteClassroom(id); await refetch() }
-    catch (e) { alert(e.message) }
-    finally { setDeleting(null) }
+  const handleToggle = async (room) => {
+    setToggling(room.id)
+    try {
+      await toggleAvailability(room.id)
+      setNotice({
+        tone: 'info',
+        text: `${room.room_number} marked as ${room.availability ? 'Unavailable' : 'Available'}.`,
+      })
+      await refetch()
+    } catch (err) {
+      setNotice({ tone: 'error', text: err.message })
+    } finally {
+      setToggling(null)
+    }
   }
 
-  const handleToggle = async (id) => {
-    setToggling(id)
-    try { await toggleAvailability(id); await refetch() }
-    catch (e) { alert(e.message) }
-    finally { setToggling(null) }
+  const confirmDelete = async () => {
+    if (!deleteItem) return
+    setDeleting(true)
+    try {
+      await deleteClassroom(deleteItem.id)
+      setNotice({ tone: 'success', text: `Deleted classroom ${deleteItem.room_number}.` })
+      setDeleteItem(null)
+      await refetch()
+    } catch (err) {
+      setNotice({ tone: 'error', text: err.message })
+    } finally {
+      setDeleting(false)
+    }
   }
 
-  if (loading) return <div className="flex items-center justify-center h-64"><Loader2 size={32} className="animate-spin text-indigo-600"/></div>
+  if (loading) return <PageSkeleton />
 
-  if (error) return (
-    <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 flex items-center gap-3">
-      <AlertCircle size={20} className="text-rose-600 shrink-0"/>
-      <div>
-        <p className="font-semibold text-rose-700">Failed to load classrooms</p>
-        <p className="text-sm text-rose-600">{error}</p>
-        <button onClick={refetch} className="mt-2 text-xs text-rose-600 underline">Retry</button>
-      </div>
-    </div>
-  )
+  if (error) {
+    return (
+      <Alert
+        tone="error"
+        title="Unable to load classrooms"
+        action={<Button variant="secondary" size="sm" onClick={refetch}>Retry</Button>}
+      >
+        {error}
+      </Alert>
+    )
+  }
 
   return (
-    <div className="space-y-5">
-      {modal && (
-        <ClassroomModal
-          initial={modal === 'add' ? null : modal}
-          onClose={() => setModal(null)}
+    <div className="space-y-6">
+      {formModal && (
+        <ClassroomFormDialog
+          initial={formModal === 'add' ? null : formModal}
+          onClose={() => setFormModal(null)}
           onSave={handleSave}
         />
       )}
+      <ConfirmDialog
+        open={!!deleteItem}
+        title="Delete classroom?"
+        message={deleteItem ? `Remove ${deleteItem.room_number} (${deleteItem.building})? Any scheduled exams assigned to this room should be regenerated.` : ''}
+        confirmLabel="Delete classroom"
+        loading={deleting}
+        onConfirm={confirmDelete}
+        onCancel={() => setDeleteItem(null)}
+      />
 
-      {/* Summary */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        {[
-          { label: 'Total Rooms',    value: list.length,                              color: 'bg-indigo-600' },
-          { label: 'Available',      value: list.filter(c=>c.availability).length,    color: 'bg-emerald-500' },
-          { label: 'Unavailable',    value: list.filter(c=>!c.availability).length,   color: 'bg-rose-500' },
-          { label: 'Total Capacity', value: list.reduce((a,c)=>a+c.capacity,0),       color: 'bg-cyan-600' },
-        ].map(({ label, value, color }) => (
-          <div key={label} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex items-center gap-3">
-            <div className={`${color} w-10 h-10 rounded-lg flex items-center justify-center`}>
-              <Building2 size={18} className="text-white"/>
-            </div>
-            <div>
-              <p className="text-xs text-slate-500 font-medium uppercase tracking-wider">{label}</p>
-              <p className="text-2xl font-bold text-slate-800">{value}</p>
-            </div>
-          </div>
-        ))}
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900 tracking-tight">Classrooms</h1>
+          <p className="text-sm text-slate-500 mt-0.5">
+            {list.filter(c => c.availability).length} of {list.length} rooms available ·{' '}
+            {list.filter(c => c.availability).reduce((a, c) => a + c.capacity, 0)} available seats
+          </p>
+        </div>
+        <Button onClick={() => setFormModal('add')}>
+          <Plus size={15} aria-hidden="true" /> Add Classroom
+        </Button>
       </div>
 
-      {/* Toolbar */}
-      <div className="flex flex-wrap gap-3 items-center">
-        <div className="flex gap-1 bg-white border border-slate-200 rounded-lg p-1">
-          {types.map(t => (
-            <button key={t} onClick={() => setFilter(t)}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-all ${filter===t?'bg-indigo-600 text-white shadow':'text-slate-600 hover:bg-slate-100'}`}>
-              {t}
-            </button>
-          ))}
-        </div>
-        <div className="ml-auto">
-          <button onClick={() => setModal('add')}
-            className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white text-sm font-semibold rounded-lg hover:bg-indigo-700 transition-colors">
-            <Plus size={15}/> Add Room
-          </button>
-        </div>
-      </div>
+      {notice && (
+        <Alert tone={notice.tone} onDismiss={() => setNotice(null)}>
+          {notice.text}
+        </Alert>
+      )}
 
-      {/* Grid cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+      {unservedSubjects.length > 0 && (
+        <Alert tone="warning" title="Insufficient classroom capacity detected">
+          {unservedSubjects.map(s => `${s.subject_code} (${s.enrolled_students} students)`).join(', ')}{' '}
+          exceeds the largest available room capacity ({maxAvailableCap} seats). Increase room capacity or make a larger hall available.
+        </Alert>
+      )}
+
+      <Card>
+        <CardHeader
+          title="Room Inventory & Capacity"
+          description="Rooms marked Unavailable are excluded by the CSP solver."
+          action={
+            <select
+              aria-label="Filter by room type"
+              value={typeFilter}
+              onChange={e => setTypeFilter(e.target.value)}
+              className="h-9 px-3 text-sm border border-slate-300 rounded-md bg-white"
+            >
+              {types.map(t => <option key={t} value={t}>{t === 'All' ? 'All Room Types' : t}</option>)}
+            </select>
+          }
+        />
+
         {filtered.length === 0 ? (
-          <div className="col-span-3 text-center py-16 text-slate-400">No classrooms found.</div>
-        ) : filtered.map(room => (
-          <div key={room.id} className="bg-white rounded-xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow p-5">
-            <div className="flex items-start justify-between mb-3">
-              <div>
-                <h4 className="font-bold text-slate-800 text-base">{room.room_number}</h4>
-                <p className="text-xs text-slate-500 mt-0.5">{room.building}</p>
-              </div>
-              <div className="flex flex-col items-end gap-1.5">
-                <span className={`px-2 py-0.5 rounded-full text-xs font-semibold ${TYPE_COLORS[room.room_type]??'bg-slate-100 text-slate-600'}`}>
-                  {room.room_type ?? 'Classroom'}
-                </span>
-                <span className={`flex items-center gap-1 text-xs font-semibold ${room.availability?'text-emerald-600':'text-rose-500'}`}>
-                  {room.availability ? <CheckCircle size={12}/> : <XCircle size={12}/>}
-                  {room.availability ? 'Available' : 'Unavailable'}
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-700 mb-3">
-              <Users size={14} className="text-slate-400"/>
-              Capacity: <span className="text-indigo-600">{room.capacity} seats</span>
-            </div>
-
-            {room.facilities && (
-              <div className="flex flex-wrap gap-1.5 mb-4">
-                {room.facilities.split(',').map(f => f.trim()).filter(Boolean).map(f => (
-                  <span key={f} className="text-xs bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">{f}</span>
-                ))}
-              </div>
-            )}
-
-            <div className="flex gap-2">
-              <button onClick={() => setModal(room)}
-                className="flex-1 py-2 text-xs font-semibold text-indigo-600 border border-indigo-200 rounded-lg hover:bg-indigo-50 transition-colors flex items-center justify-center gap-1">
-                <Edit size={12}/> Edit
-              </button>
-              <button onClick={() => handleToggle(room.id)} disabled={toggling === room.id}
-                className={`flex-1 py-2 text-xs font-semibold rounded-lg transition-colors flex items-center justify-center gap-1 ${
-                  room.availability
-                    ? 'text-rose-600 border border-rose-200 hover:bg-rose-50'
-                    : 'text-emerald-600 border border-emerald-200 hover:bg-emerald-50'
-                }`}>
-                {toggling === room.id ? <Loader2 size={12} className="animate-spin"/> : null}
-                {room.availability ? 'Mark Unavailable' : 'Mark Available'}
-              </button>
-              <button onClick={() => handleDelete(room.id)} disabled={deleting === room.id}
-                className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 rounded-lg transition-colors">
-                {deleting === room.id ? <Loader2 size={12} className="animate-spin"/> : <Trash2 size={12}/>}
-              </button>
-            </div>
+          <div className="p-6">
+            <EmptyState
+              icon={Building2}
+              title="No classrooms found"
+              description="Add examination halls or classrooms so exams can be scheduled."
+              action={<Button onClick={() => setFormModal('add')}>Add Classroom</Button>}
+            />
           </div>
-        ))}
-      </div>
+        ) : (
+          <TableContainer>
+            <thead>
+              <tr>
+                <Th>Room Number</Th>
+                <Th>Building</Th>
+                <Th>Type</Th>
+                <Th>Capacity</Th>
+                <Th>Availability</Th>
+                <Th>Capacity Fit</Th>
+                <Th className="text-right">Actions</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map(room => {
+                const tooSmallForAll = subjList.length > 0 && room.capacity < minSubjEnrollment
+                const eligibleCount = subjList.filter(s => s.enrolled_students <= room.capacity).length
+                return (
+                  <tr key={room.id} className="hover:bg-slate-50/70 transition-colors">
+                    <Td className="font-mono text-xs font-semibold text-slate-900">{room.room_number}</Td>
+                    <Td className="text-slate-700">{room.building}</Td>
+                    <Td><Badge tone="neutral" showIcon={false}>{room.room_type ?? 'Classroom'}</Badge></Td>
+                    <Td className="tabular-nums font-medium text-slate-900">{room.capacity} seats</Td>
+                    <Td>
+                      {room.availability ? (
+                        <Badge tone="success">Available</Badge>
+                      ) : (
+                        <Badge tone="error">Unavailable</Badge>
+                      )}
+                    </Td>
+                    <Td className="text-xs">
+                      {!room.availability ? (
+                        <span className="text-slate-400">Excluded from scheduling</span>
+                      ) : tooSmallForAll ? (
+                        <Badge tone="warning">Too small (&lt; {minSubjEnrollment} seats)</Badge>
+                      ) : (
+                        <span className="text-slate-600">Fits {eligibleCount} / {subjList.length} subjects</span>
+                      )}
+                    </Td>
+                    <Td className="text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={toggling === room.id}
+                          onClick={() => handleToggle(room)}
+                        >
+                          {room.availability ? 'Set Unavailable' : 'Set Available'}
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => setFormModal(room)} aria-label={`Edit ${room.room_number}`}>
+                          <Edit size={13} aria-hidden="true" /> Edit
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="text-red-700 hover:bg-red-50"
+                          onClick={() => setDeleteItem(room)}
+                          aria-label={`Delete ${room.room_number}`}
+                        >
+                          <Trash2 size={13} aria-hidden="true" /> Delete
+                        </Button>
+                      </div>
+                    </Td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </TableContainer>
+        )}
+      </Card>
     </div>
   )
 }

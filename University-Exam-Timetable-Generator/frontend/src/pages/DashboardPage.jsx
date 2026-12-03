@@ -1,74 +1,124 @@
 import { useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   Users, BookOpen, Building2, CalendarDays,
-  AlertTriangle, Zap, CheckCircle, XCircle, Activity, TrendingUp, GraduationCap,
+  ArrowRight, PlayCircle, AlertTriangle, CheckCircle2, Clock,
 } from 'lucide-react'
 import {
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
-  PieChart, Pie, Cell, Legend,
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer,
 } from 'recharts'
-import { useNavigate } from 'react-router-dom'
-import { getStudents, getSubjects, getClassrooms, getTimetable, getConfiguration } from '../api/client'
-import { UNIVERSITY_INFO, formatDateDDMMYYYY, formatDateShortDDMM } from '../utils/formatters'
-
-const DEPT_COLORS_PIE = ['#4f46e5', '#0891b2', '#d97706', '#059669', '#7c3aed', '#db2777']
-
-const StatCard = ({ title, value, icon: Icon, color, sub, loading }) => {
-  const styles = {
-    indigo:  { icon: 'bg-indigo-600',  text: 'text-indigo-600',  border: 'border-indigo-100'  },
-    cyan:    { icon: 'bg-cyan-600',    text: 'text-cyan-600',    border: 'border-cyan-100'    },
-    emerald: { icon: 'bg-emerald-600', text: 'text-emerald-600', border: 'border-emerald-100' },
-    amber:   { icon: 'bg-amber-600',   text: 'text-amber-600',   border: 'border-amber-100'   },
-    violet:  { icon: 'bg-violet-600',  text: 'text-violet-600',  border: 'border-violet-100'  },
-    rose:    { icon: 'bg-rose-600',    text: 'text-rose-600',    border: 'border-rose-100'    },
-  }
-  const s = styles[color] ?? styles.indigo
-  return (
-    <div className={`bg-white rounded-xl border ${s.border} p-5 shadow-sm hover:shadow-md transition-shadow`}>
-      <div className="flex items-start justify-between">
-        <div>
-          <p className="text-xs font-semibold text-slate-500 uppercase tracking-widest">{title}</p>
-          {loading
-            ? <div className="h-9 w-16 bg-slate-100 animate-pulse rounded mt-1"/>
-            : <p className="text-3xl font-bold text-slate-800 mt-1">{value}</p>
-          }
-          {sub && <p className={`text-xs mt-1 ${s.text} font-medium`}>{sub}</p>}
-        </div>
-        <div className={`${s.icon} p-2.5 rounded-lg`}>
-          <Icon size={20} className="text-white"/>
-        </div>
-      </div>
-    </div>
-  )
-}
+import {
+  getStudents, getSubjects, getClassrooms, getTimetable,
+  getConfiguration, getTimetableConflicts, getAlgorithmLogs,
+} from '../api/client'
+import {
+  UNIVERSITY_INFO, formatDateDDMMYYYY, formatDateShortDDMM, formatDateTimeIST,
+} from '../utils/formatters'
+import {
+  Button, Card, CardHeader, CardBody, StatTile, Badge, PageSkeleton, EmptyState,
+} from '../components/ui'
 
 export default function DashboardPage() {
   const navigate = useNavigate()
-  const [students,   setStudents]   = useState([])
-  const [subjects,   setSubjects]   = useState([])
-  const [classrooms, setClassrooms] = useState([])
-  const [timetable,  setTimetable]  = useState([])
-  const [activeCfg,  setActiveCfg]  = useState(null)
-  const [loading,    setLoading]    = useState(true)
+  const [state, setState] = useState({
+    loading: true,
+    error: null,
+    students: [],
+    subjects: [],
+    classrooms: [],
+    timetable: [],
+    config: null,
+    conflicts: null,
+    algoLogs: null,
+  })
 
   useEffect(() => {
-    setLoading(true)
+    let active = true
     Promise.allSettled([
       getStudents(),
       getSubjects(),
       getClassrooms(),
       getTimetable(),
       getConfiguration(),
-    ]).then(([s, sub, cls, tt, cfg]) => {
-      if (s.status   === 'fulfilled') setStudents(s.value.data)
-      if (sub.status === 'fulfilled') setSubjects(sub.value.data)
-      if (cls.status === 'fulfilled') setClassrooms(cls.value.data)
-      if (tt.status  === 'fulfilled') setTimetable(tt.value.data)
-      if (cfg.status === 'fulfilled' && cfg.value.data?.length > 0) setActiveCfg(cfg.value.data[0])
-    }).finally(() => setLoading(false))
+      getTimetableConflicts(),
+      getAlgorithmLogs(),
+    ]).then(([st, su, cl, tt, cfg, conf, logs]) => {
+      if (!active) return
+      setState({
+        loading:    false,
+        error:      null,
+        students:   st.status   === 'fulfilled' ? st.value.data : [],
+        subjects:   su.status   === 'fulfilled' ? su.value.data : [],
+        classrooms: cl.status   === 'fulfilled' ? cl.value.data : [],
+        timetable:  tt.status   === 'fulfilled' ? tt.value.data : [],
+        config:     cfg.status  === 'fulfilled' && cfg.value.data?.length > 0 ? cfg.value.data[0] : null,
+        conflicts:  conf.status === 'fulfilled' ? conf.value.data : null,
+        algoLogs:   logs.status === 'fulfilled' ? logs.value.data : null,
+      })
+    })
+    return () => { active = false }
   }, [])
 
-  // Exams per date (formatted DD-MM)
+  if (state.loading) return <PageSkeleton />
+
+  const { students, subjects, classrooms, timetable, config, conflicts, algoLogs } = state
+  const availableRooms = classrooms.filter(c => c.availability)
+  const unavailableRooms = classrooms.filter(c => !c.availability)
+  const maxRoomCap = availableRooms.length ? Math.max(...availableRooms.map(r => r.capacity)) : 0
+  const oversizedSubjects = subjects.filter(s => s.enrolled_students > maxRoomCap)
+
+  // Warnings computed strictly from actual DB state
+  const warnings = []
+  if (!config) {
+    warnings.push({
+      title: 'Examination configuration missing',
+      detail: 'Define an exam date window and time slots before running the scheduler.',
+      path: '/exam-config',
+      actionLabel: 'Configure session',
+    })
+  }
+  if (subjects.length === 0) {
+    warnings.push({
+      title: 'No subjects configured',
+      detail: 'Add subjects or load the sample academic dataset from Settings.',
+      path: '/subjects',
+      actionLabel: 'Manage subjects',
+    })
+  }
+  if (availableRooms.length === 0) {
+    warnings.push({
+      title: 'No available classrooms',
+      detail: 'All classrooms are marked unavailable or none have been added.',
+      path: '/classrooms',
+      actionLabel: 'Review rooms',
+    })
+  }
+  if (oversizedSubjects.length > 0 && availableRooms.length > 0) {
+    warnings.push({
+      title: `${oversizedSubjects.length} subject(s) exceed maximum room capacity (${maxRoomCap})`,
+      detail: oversizedSubjects.map(s => `${s.subject_code} (${s.enrolled_students})`).join(', '),
+      path: '/classrooms',
+      actionLabel: 'Check capacity',
+    })
+  }
+  if ((conflicts?.total_conflicts ?? 0) > 0) {
+    warnings.push({
+      title: `${conflicts.total_conflicts} hard-constraint conflict(s) detected`,
+      detail: 'Inspect conflict details and regenerate a conflict-free timetable.',
+      path: '/conflicts',
+      actionLabel: 'Inspect conflicts',
+    })
+  }
+  if (unavailableRooms.length > 0) {
+    warnings.push({
+      title: `${unavailableRooms.length} classroom marked unavailable`,
+      detail: unavailableRooms.map(r => r.room_number).join(', ') + ' will be excluded during scheduling.',
+      path: '/classrooms',
+      actionLabel: 'Manage rooms',
+    })
+  }
+
+  // Daily exam distribution (DD-MM)
   const examByDate = (() => {
     const map = {}
     for (const e of timetable) {
@@ -76,201 +126,304 @@ export default function DashboardPage() {
     }
     return Object.entries(map)
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([iso, exams]) => ({ name: formatDateShortDDMM(iso), exams }))
-      .slice(0, 15)
+      .map(([iso, count]) => ({ date: formatDateShortDDMM(iso), exams: count }))
   })()
 
-  // Department distribution
-  const deptDist = (() => {
-    const map = {}
-    for (const e of timetable) {
-      const d = e.subject?.department ?? 'Other'
-      map[d] = (map[d] ?? 0) + 1
+  // Classroom seat & booking summary
+  const roomSummary = availableRooms.map(r => {
+    const hosted = timetable.filter(t => t.classroom_id === r.id)
+    const peakStudents = hosted.length ? Math.max(...hosted.map(h => h.subject?.enrolled_students ?? 0)) : 0
+    const peakPct = r.capacity > 0 ? Math.round((peakStudents / r.capacity) * 100) : 0
+    return {
+      room: r.room_number,
+      building: r.building,
+      capacity: r.capacity,
+      exams: hosted.length,
+      peakPct,
     }
-    return Object.entries(map).map(([name, value], i) => ({
-      name, value, color: DEPT_COLORS_PIE[i % DEPT_COLORS_PIE.length],
-    }))
-  })()
+  })
 
-  // Classroom utilisation
-  const roomUtil = (() => {
-    const counts = {}
-    for (const e of timetable) {
-      const r = e.classroom?.room_number ?? 'Unknown'
-      counts[r] = (counts[r] ?? 0) + 1
-    }
-    const max = Math.max(...Object.values(counts), 1)
-    return Object.entries(counts).map(([name, count]) => ({
-      name,
-      utilization: Math.round((count / max) * 100),
-    }))
-  })()
+  // Recent real system events
+  const activities = []
+  if (algoLogs?.timestamp) {
+    activities.push({
+      label: algoLogs.status === 'success' ? 'Timetable solver completed' : `Solver status: ${algoLogs.status}`,
+      detail: algoLogs.message,
+      time: formatDateTimeIST(algoLogs.timestamp),
+    })
+  }
+  if (config) {
+    activities.push({
+      label: `Active session: ${config.session_name}`,
+      detail: `${formatDateDDMMYYYY(config.start_date)} to ${formatDateDDMMYYYY(config.end_date)} · ${config.start_time}–${config.end_time} IST`,
+      time: formatDateTimeIST(config.updated_at || config.created_at),
+    })
+  }
+  if (timetable.length > 0) {
+    activities.push({
+      label: `${timetable.length} examinations scheduled`,
+      detail: `Across ${new Set(timetable.map(t => t.exam_date)).size} exam dates and ${new Set(timetable.map(t => t.classroom_id)).size} classrooms`,
+      time: formatDateTimeIST(timetable[0].updated_at || timetable[0].created_at),
+    })
+  }
 
-  const scheduledExams = timetable.length
-  const availableRooms = classrooms.filter(c => c.availability).length
+  const isScheduleValid = timetable.length > 0 && (conflicts?.total_conflicts ?? 0) === 0
 
   return (
     <div className="space-y-6">
-      {/* University Identity Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-900 to-indigo-700 rounded-xl p-5 text-white shadow-sm flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5">
-          <div className="w-12 h-12 bg-white/10 rounded-xl flex items-center justify-center shrink-0">
-            <GraduationCap size={26} className="text-indigo-200"/>
-          </div>
-          <div>
-            <h2 className="font-bold text-lg leading-tight">{UNIVERSITY_INFO.name}</h2>
-            <p className="text-indigo-200 text-xs md:text-sm mt-0.5">
-              {UNIVERSITY_INFO.projectName} · {UNIVERSITY_INFO.sessionLabel}
-            </p>
-          </div>
-        </div>
-        <div className="text-left sm:text-right text-xs text-indigo-100 space-y-0.5">
-          <p className="font-semibold">
-            {activeCfg
-              ? `${activeCfg.session_name}: ${formatDateDDMMYYYY(activeCfg.start_date)} to ${formatDateDDMMYYYY(activeCfg.end_date)}`
-              : UNIVERSITY_INFO.sessionLabel}
-          </p>
-          <p className="text-indigo-200">
-            Region: {UNIVERSITY_INFO.region} · Timezone: {UNIVERSITY_INFO.timezoneLabel}
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900 tracking-tight">
+            Examination Scheduling Overview
+          </h1>
+          <p className="text-sm text-slate-500 mt-0.5">
+            {UNIVERSITY_INFO.name} · {UNIVERSITY_INFO.sessionLabel}
+            {config ? ` · Window ${formatDateDDMMYYYY(config.start_date)} to ${formatDateDDMMYYYY(config.end_date)}` : ''}
           </p>
         </div>
-      </div>
-
-      {/* Stats */}
-      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
-        <StatCard loading={loading} title="Total Students"  value={students.length}   icon={Users}         color="indigo"  sub={`${new Set(students.map(s=>s.department)).size} departments`}/>
-        <StatCard loading={loading} title="Total Subjects"  value={subjects.length}   icon={BookOpen}      color="cyan"    sub={`${new Set(subjects.map(s=>s.department)).size} departments`}/>
-        <StatCard loading={loading} title="Classrooms"      value={classrooms.length} icon={Building2}     color="emerald" sub={`${availableRooms} available`}/>
-        <StatCard loading={loading} title="Scheduled Exams" value={scheduledExams}    icon={CalendarDays}  color="violet"  sub={scheduledExams ? `Session ${UNIVERSITY_INFO.session}` : 'Not yet'}/>
-        <StatCard loading={loading} title="Rooms Available" value={availableRooms}    icon={Activity}      color="amber"   sub={`of ${classrooms.length} total`}/>
-        <StatCard loading={loading} title="Exam Days"       value={new Set(timetable.map(e=>e.exam_date)).size} icon={AlertTriangle} color="rose" sub={scheduledExams ? 'IST Schedule' : '—'}/>
-      </div>
-
-      {/* Charts row */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm lg:col-span-2">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h3 className="font-semibold text-slate-800">Exam Distribution</h3>
-              <p className="text-xs text-slate-500">Exams scheduled per date (DD-MM)</p>
-            </div>
-            <span className="text-xs bg-indigo-50 text-indigo-600 font-medium px-2.5 py-1 rounded-full">
-              {examByDate.length} days
-            </span>
-          </div>
-          {loading ? (
-            <div className="h-48 bg-slate-50 animate-pulse rounded-xl"/>
-          ) : examByDate.length === 0 ? (
-            <div className="h-48 flex items-center justify-center text-sm text-slate-400">
-              No timetable generated yet.
-            </div>
-          ) : (
-            <ResponsiveContainer width="100%" height={200}>
-              <BarChart data={examByDate}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9"/>
-                <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#94a3b8' }} axisLine={false} tickLine={false}/>
-                <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#94a3b8' }} axisLine={false} tickLine={false}/>
-                <Tooltip contentStyle={{ borderRadius: 8, border: 'none', boxShadow: '0 4px 20px rgba(0,0,0,0.1)' }}/>
-                <Bar dataKey="exams" name="Exams" fill="#4f46e5" radius={[6, 6, 0, 0]}/>
-              </BarChart>
-            </ResponsiveContainer>
-          )}
-        </div>
-
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-          <div className="mb-4">
-            <h3 className="font-semibold text-slate-800">By Department</h3>
-            <p className="text-xs text-slate-500">Exam count per department</p>
-          </div>
-          {loading ? (
-            <div className="h-48 bg-slate-50 animate-pulse rounded-xl"/>
-          ) : deptDist.length === 0 ? (
-            <div className="h-48 flex items-center justify-center text-sm text-slate-400">No data.</div>
-          ) : (
-            <ResponsiveContainer width="100%" height={200}>
-              <PieChart>
-                <Pie data={deptDist} cx="50%" cy="50%" innerRadius={55} outerRadius={80} paddingAngle={3} dataKey="value">
-                  {deptDist.map((entry, i) => <Cell key={i} fill={entry.color}/>)}
-                </Pie>
-                <Tooltip contentStyle={{ borderRadius: 8, border: 'none', boxShadow: '0 4px 20px rgba(0,0,0,0.1)' }}/>
-                <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 11 }}/>
-              </PieChart>
-            </ResponsiveContainer>
-          )}
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" onClick={() => navigate('/timetable')}>
+            View Timetable
+          </Button>
+          <Button onClick={() => navigate('/generate')}>
+            <PlayCircle size={15} aria-hidden="true" />
+            Generate Timetable
+          </Button>
         </div>
       </div>
 
-      {/* Classroom utilisation + System status */}
+      {/* Primary KPIs */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <StatTile
+          label="Total Students"
+          value={students.length}
+          meta={`${new Set(students.map(s => s.department)).size} academic departments`}
+          icon={Users}
+        />
+        <StatTile
+          label="Total Subjects"
+          value={subjects.length}
+          meta={`${subjects.reduce((a, s) => a + s.enrolled_students, 0)} total seat enrollments`}
+          icon={BookOpen}
+        />
+        <StatTile
+          label="Classrooms"
+          value={`${availableRooms.length} / ${classrooms.length}`}
+          meta={`${availableRooms.reduce((a, c) => a + c.capacity, 0)} available seats`}
+          icon={Building2}
+        />
+        <StatTile
+          label="Scheduled Exams"
+          value={timetable.length}
+          meta={
+            timetable.length === 0
+              ? 'No schedule generated yet'
+              : `${new Set(timetable.map(t => t.exam_date)).size} exam dates assigned`
+          }
+          icon={CalendarDays}
+        />
+      </div>
+
+      {/* Generation Status + Warnings */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm lg:col-span-2">
-          <h3 className="font-semibold text-slate-800 mb-4">Classroom Utilization</h3>
-          {loading ? (
-            <div className="space-y-3">{[1, 2, 3].map(i => <div key={i} className="h-6 bg-slate-50 animate-pulse rounded"/>)}</div>
-          ) : roomUtil.length === 0 ? (
-            <p className="text-sm text-slate-400 py-6 text-center">No timetable data yet.</p>
-          ) : (
-            <div className="space-y-3">
-              {roomUtil.map(room => (
-                <div key={room.name}>
-                  <div className="flex justify-between text-xs mb-1">
-                    <span className="font-medium text-slate-700">{room.name}</span>
-                    <span className={`font-semibold ${room.utilization >= 90 ? 'text-rose-500' : 'text-indigo-600'}`}>
-                      {room.utilization}%
-                    </span>
+        <Card className="lg:col-span-2">
+          <CardHeader
+            title="Latest Timetable Status"
+            description="Verification against all hard constraints and optimization metrics"
+            action={
+              timetable.length === 0 ? (
+                <Badge tone="neutral">Not Generated</Badge>
+              ) : isScheduleValid ? (
+                <Badge tone="success">Conflict-Free</Badge>
+              ) : (
+                <Badge tone="error">Conflicts Detected</Badge>
+              )
+            }
+          />
+          <CardBody className="space-y-4">
+            {timetable.length === 0 ? (
+              <EmptyState
+                icon={CalendarDays}
+                title="No timetable generated for Academic Session 2026"
+                description="Review your exam configuration and run the CSP backtracking solver to produce a verified schedule."
+                action={
+                  <Button onClick={() => navigate('/generate')}>
+                    Go to Generate Timetable
+                  </Button>
+                }
+              />
+            ) : (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-1">
+                  <div>
+                    <p className="text-xs text-slate-500">Scheduled Exams</p>
+                    <p className="text-lg font-semibold text-slate-900 mt-0.5">{timetable.length} / {subjects.length}</p>
                   </div>
-                  <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                  <div>
+                    <p className="text-xs text-slate-500">Hard Conflicts</p>
+                    <p className="text-lg font-semibold text-slate-900 mt-0.5">{conflicts?.total_conflicts ?? 0}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-500">Soft Penalty</p>
+                    <p className="text-lg font-semibold text-slate-900 mt-0.5">
+                      {algoLogs?.penalties?.total_penalty !== undefined
+                        ? `${algoLogs.penalties.total_penalty} (${algoLogs.penalties.quality})`
+                        : 'See Analytics'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-500">Solver Backtracks</p>
+                    <p className="text-lg font-semibold text-slate-900 mt-0.5">
+                      {algoLogs?.stats?.backtracks ?? '—'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
+                  <Button variant="secondary" size="sm" onClick={() => navigate('/timetable')}>
+                    Inspect Timetable <ArrowRight size={13} aria-hidden="true" />
+                  </Button>
+                  <Button variant="secondary" size="sm" onClick={() => navigate('/analytics')}>
+                    Optimization &amp; Analytics
+                  </Button>
+                  <Button variant="secondary" size="sm" onClick={() => navigate('/ai-visualization')}>
+                    Algorithm Trace
+                  </Button>
+                </div>
+              </>
+            )}
+          </CardBody>
+        </Card>
+
+        {/* Scheduling Warnings */}
+        <Card>
+          <CardHeader
+            title="Scheduling Advisories"
+            description="Pre-checks and capacity notices"
+          />
+          <CardBody className="space-y-3">
+            {warnings.length === 0 ? (
+              <div className="flex items-start gap-2.5 text-sm text-slate-600">
+                <CheckCircle2 size={16} className="text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <p className="font-medium text-slate-900">All readiness checks passed</p>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Configuration, classrooms, and subjects are ready for scheduling.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              warnings.map((w, idx) => (
+                <div key={idx} className="border border-slate-200 rounded-md p-3 bg-slate-50/70 space-y-1.5">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle size={14} className="text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                    <p className="text-xs font-semibold text-slate-900">{w.title}</p>
+                  </div>
+                  <p className="text-xs text-slate-600 pl-5">{w.detail}</p>
+                  <div className="pl-5">
+                    <button
+                      type="button"
+                      onClick={() => navigate(w.path)}
+                      className="text-xs font-medium text-blue-950 hover:underline"
+                    >
+                      {w.actionLabel} →
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </CardBody>
+        </Card>
+      </div>
+
+      {/* Charts & Classroom Utilization */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <Card className="lg:col-span-2">
+          <CardHeader
+            title="Exams Scheduled by Date"
+            description="Daily exam count across the active schedule (DD-MM)"
+          />
+          <CardBody>
+            {examByDate.length === 0 ? (
+              <p className="text-sm text-slate-500 py-10 text-center">
+                No daily distribution to chart until a timetable is generated.
+              </p>
+            ) : (
+              <ResponsiveContainer width="100%" height={220}>
+                <BarChart data={examByDate}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                  <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                  <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                  <RechartsTooltip
+                    contentStyle={{ borderRadius: 6, border: '1px solid #e2e8f0', boxShadow: 'none', fontSize: 12 }}
+                  />
+                  <Bar dataKey="exams" name="Scheduled Exams" fill="#1e3a8a" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
+          </CardBody>
+        </Card>
+
+        <Card>
+          <CardHeader
+            title="Recent Activity"
+            description="Database & solver timestamps (IST)"
+          />
+          <CardBody className="space-y-4">
+            {activities.length === 0 ? (
+              <p className="text-xs text-slate-500">No recent scheduling activity recorded.</p>
+            ) : (
+              activities.map((a, idx) => (
+                <div key={idx} className="flex items-start gap-2.5">
+                  <Clock size={14} className="text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900">{a.label}</p>
+                    <p className="text-xs text-slate-600 mt-0.5">{a.detail}</p>
+                    <p className="text-[11px] text-slate-400 font-mono mt-0.5">{a.time}</p>
+                  </div>
+                </div>
+              ))
+            )}
+          </CardBody>
+        </Card>
+      </div>
+
+      {/* Classroom Usage Summary */}
+      {roomSummary.length > 0 && (
+        <Card>
+          <CardHeader
+            title="Classroom Allocation Summary"
+            description="Available examination halls and peak seat utilization"
+            action={
+              <Button variant="ghost" size="sm" onClick={() => navigate('/classrooms')}>
+                Manage classrooms
+              </Button>
+            }
+          />
+          <CardBody>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {roomSummary.map((r) => (
+                <div key={r.room} className="border border-slate-200 rounded-md p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-semibold text-slate-900">{r.room}</span>
+                    <span className="text-xs text-slate-500">{r.capacity} seats</span>
+                  </div>
+                  <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
                     <div
-                      className={`h-full rounded-full transition-all ${room.utilization >= 90 ? 'bg-rose-500' : 'bg-indigo-500'}`}
-                      style={{ width: `${room.utilization}%` }}
+                      className="h-full bg-blue-950 rounded-full"
+                      style={{ width: `${Math.min(100, r.peakPct)}%` }}
                     />
+                  </div>
+                  <div className="flex justify-between text-xs text-slate-500">
+                    <span>{r.exams} exam{r.exams !== 1 ? 's' : ''} hosted</span>
+                    <span className="font-medium text-slate-700">{r.peakPct}% peak</span>
                   </div>
                 </div>
               ))}
             </div>
-          )}
-        </div>
-
-        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-          <h3 className="font-semibold text-slate-800 mb-4">System Status ({UNIVERSITY_INFO.shortName})</h3>
-          <div className="space-y-3">
-            {[
-              { label: 'Students loaded',     done: students.length > 0 },
-              { label: 'Subjects configured', done: subjects.length > 0 },
-              { label: 'Rooms available',     done: availableRooms > 0 },
-              { label: 'Timetable generated', done: timetable.length > 0 },
-            ].map(({ label, done }) => (
-              <div key={label} className="flex items-center gap-3">
-                {done
-                  ? <CheckCircle size={16} className="text-emerald-500 shrink-0"/>
-                  : <XCircle    size={16} className="text-slate-300 shrink-0"/>}
-                <span className={`text-sm ${done ? 'text-slate-700' : 'text-slate-400'}`}>{label}</span>
-              </div>
-            ))}
-          </div>
-          <button onClick={() => navigate('/generate')}
-            className="mt-5 w-full flex items-center justify-center gap-2 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg transition-colors">
-            <Zap size={15}/> Generate Timetable
-          </button>
-        </div>
-      </div>
-
-      {/* Quick actions */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-        <h3 className="font-semibold text-slate-800 mb-4">Quick Actions</h3>
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-          {[
-            { label: 'Generate Timetable', path: '/generate',         color: 'bg-indigo-600 hover:bg-indigo-700 text-white',   icon: Zap },
-            { label: 'View Timetable',     path: '/timetable',        color: 'bg-cyan-600 hover:bg-cyan-700 text-white',       icon: CalendarDays },
-            { label: 'Detect Conflicts',   path: '/conflicts',        color: 'bg-rose-600 hover:bg-rose-700 text-white',       icon: AlertTriangle },
-            { label: 'AI Visualization',   path: '/ai-visualization', color: 'bg-emerald-600 hover:bg-emerald-700 text-white', icon: TrendingUp },
-          ].map(({ label, path, color, icon: Icon }) => (
-            <button key={label} onClick={() => navigate(path)}
-              className={`flex items-center gap-2 px-4 py-3 rounded-lg text-sm font-semibold transition-all ${color} shadow-sm`}>
-              <Icon size={16}/> {label}
-            </button>
-          ))}
-        </div>
-      </div>
+          </CardBody>
+        </Card>
+      )}
     </div>
   )
 }

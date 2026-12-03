@@ -1,459 +1,612 @@
-import { useState, useRef, useEffect } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import {
-  Zap, CheckCircle, Clock, RotateCcw, Cpu, Database, Brain, Shield,
-  Loader2, XCircle, Building2, BookOpen, CalendarDays, Sparkles,
+  AlertTriangle,
+  ArrowRight,
+  CalendarDays,
+  CheckCircle2,
+  Cpu,
+  Play,
+  Sparkles,
+  Trash2,
 } from 'lucide-react'
 import {
-  generateTimetable, optimizeTimetable, getSubjects, getClassrooms, getConfiguration, loadSampleData,
+  clearTimetable,
+  generateTimetable,
+  getClassrooms,
+  getConfiguration,
+  getConstraints,
+  getSubjects,
+  getTimetable,
+  optimizeTimetable,
 } from '../api/client'
-import { useNavigate } from 'react-router-dom'
-import { formatTimeIST } from '../utils/formatters'
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  ConfirmDialog,
+  Input,
+  PageSkeleton,
+  StatTile,
+  Tooltip,
+} from '../components/ui'
+import { UNIVERSITY_INFO, formatDateDDMMYYYY } from '../utils/formatters'
 
-const STEPS = [
-  { id: 1, label: 'Loading Data',           desc: 'Fetch exams, rooms, and configuration from database' },
-  { id: 2, label: 'Building CSP Model',     desc: 'Define variables, domains, and constraint graph' },
-  { id: 3, label: 'Applying MRV & Degree',  desc: 'Order variables by heuristics to minimise search' },
-  { id: 4, label: 'Backtracking Search',    desc: 'Assign values with forward checking & LCV' },
-  { id: 5, label: 'Validating Solution',    desc: 'Ensure all hard constraints are satisfied' },
-  { id: 6, label: 'Saving Schedule',        desc: 'Persist timetable to database' },
+function nowISTTimeString() {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date())
+}
+
+const PROGRESS_STAGES = [
+  'Fetching subjects, enrollments, classrooms & constraints from SQLite',
+  'Constructing CSP variables and filtering initial domains',
+  'Running recursive Backtracking Search with MRV, Degree, LCV & Forward Checking',
+  'Validating zero hard-constraint violations & computing soft penalties',
+  'Persisting valid examination schedule to database',
 ]
 
-const STEP_ICONS = [Database, Brain, Cpu, Zap, Shield, CheckCircle]
-
 export default function GenerateTimetablePage() {
-  const navigate = useNavigate()
+  const [loading, setLoading] = useState(true)
+  const [config, setConfig] = useState(null)
+  const [subjects, setSubjects] = useState([])
+  const [classrooms, setClassrooms] = useState([])
+  const [constraints, setConstraints] = useState([])
+  const [existingCount, setExistingCount] = useState(0)
+
   const [options, setOptions] = useState({
     use_mrv: true,
     use_degree: true,
     use_lcv: true,
     use_forward_checking: true,
-    max_backtracks: 5000,
+    max_backtracks: 10000,
     timeout_seconds: 60,
   })
-  const [summary, setSummary] = useState({
-    subjects: null,
-    availableRooms: null,
-    totalRooms: null,
-    configReady: false,
-    sessionName: '—',
-  })
-  const [seeding,     setSeeding]     = useState(false)
-  const [status,      setStatus]      = useState('idle')   // idle | running | done | error
-  const [progress,    setProgress]    = useState(0)
-  const [currentStep, setCurrentStep] = useState(0)
-  const [log,         setLog]         = useState([])
-  const [result,      setResult]      = useState(null)
-  const [errMsg,      setErrMsg]      = useState('')
-  const logRef = useRef(null)
+  const [optionErrors, setOptionErrors] = useState({})
 
-  const fetchSummary = () => {
-    Promise.allSettled([getSubjects(), getClassrooms(), getConfiguration()]).then(([sub, cls, cfg]) => {
-      const subList = sub.status === 'fulfilled' ? sub.value.data : []
-      const clsList = cls.status === 'fulfilled' ? cls.value.data : []
-      const cfgList = cfg.status === 'fulfilled' ? cfg.value.data : []
-      setSummary({
-        subjects: subList.length,
-        availableRooms: clsList.filter(c => c.availability).length,
-        totalRooms: clsList.length,
-        configReady: cfgList.length > 0,
-        sessionName: cfgList[0]?.session_name ?? 'Not configured',
-      })
-    })
-  }
+  const [running, setRunning] = useState(false)
+  const [optimizing, setOptimizing] = useState(false)
+  const [stageIndex, setStageIndex] = useState(-1)
+  const [logs, setLogs] = useState([])
+  const [result, setResult] = useState(null)
+  const [notice, setNotice] = useState(null)
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [clearing, setClearing] = useState(false)
 
-  useEffect(() => {
-    fetchSummary()
+  const appendLog = useCallback((message) => {
+    setLogs((prev) => [...prev, `[${nowISTTimeString()} IST] ${message}`])
   }, [])
 
-  const addLog = (msg, type = 'info') => {
-    setLog(prev => {
-      const updated = [...prev, { msg, type, time: `${formatTimeIST(new Date())} IST` }]
-      setTimeout(() => logRef.current?.scrollTo({ top: 99999, behavior: 'smooth' }), 50)
-      return updated
-    })
-  }
-
-  const simulateSteps = async (totalSteps) => {
-    for (let i = 0; i < totalSteps - 1; i++) {
-      await new Promise(r => setTimeout(r, 250))
-      setCurrentStep(i + 1)
-      setProgress(Math.round(((i + 1) / totalSteps) * 85))
-      addLog(`[Step ${i + 1}] ${STEPS[i].label} — ${STEPS[i].desc}`)
-    }
-  }
-
-  const handleLoadSample = async () => {
-    setSeeding(true)
+  const loadReadiness = useCallback(async () => {
     try {
-      const { data } = await loadSampleData()
-      addLog(`📦 ${data.message} (${data.students} students, ${data.subjects} subjects, ${data.classrooms} rooms)`, 'success')
-      fetchSummary()
-    } catch (e) {
-      addLog(`❌ Failed to load sample data: ${e.message}`, 'error')
+      const [cfgsRes, subjsRes, roomsRes, cstsRes, entriesRes] = await Promise.all([
+        getConfiguration(),
+        getSubjects(),
+        getClassrooms(),
+        getConstraints(),
+        getTimetable(),
+      ])
+      const cfgs = cfgsRes?.data ?? cfgsRes ?? []
+      const subjs = subjsRes?.data ?? subjsRes ?? []
+      const rooms = roomsRes?.data ?? roomsRes ?? []
+      const csts = cstsRes?.data ?? cstsRes ?? []
+      const entries = entriesRes?.data ?? entriesRes ?? []
+      const sortedCfgs = [...cfgs].sort((a, b) => b.id - a.id)
+      setConfig(sortedCfgs[0] ?? null)
+      setSubjects(subjs)
+      setClassrooms(rooms)
+      setConstraints(csts)
+      setExistingCount(entries.length)
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'Failed to load scheduling prerequisites',
+        message: err?.response?.data?.detail || err.message,
+      })
     } finally {
-      setSeeding(false)
+      setLoading(false)
     }
+  }, [])
+
+  useEffect(() => {
+    loadReadiness()
+  }, [loadReadiness])
+
+  const readiness = useMemo(() => {
+    const availableRooms = classrooms.filter((r) => r.availability)
+    const maxRoomCap = availableRooms.reduce((m, r) => Math.max(m, r.capacity || 0), 0)
+    const maxEnrollment = subjects.reduce((m, s) => Math.max(m, s.enrolled_students || 0), 0)
+    const oversizedSubjects = subjects.filter((s) => (s.enrolled_students || 0) > maxRoomCap)
+
+    const items = [
+      {
+        label: 'Active Exam Session Window',
+        ok: Boolean(config),
+        detail: config
+          ? `${formatDateDDMMYYYY(config.start_date)} – ${formatDateDDMMYYYY(config.end_date)} (${config.start_time}–${config.end_time} IST)`
+          : 'No active configuration saved in Exam Config.',
+      },
+      {
+        label: 'Registered Subjects',
+        ok: subjects.length > 0,
+        detail:
+          subjects.length > 0
+            ? `${subjects.length} subjects ready to schedule`
+            : 'Add at least one subject before running the solver.',
+      },
+      {
+        label: 'Available Classrooms & Capacity Fit',
+        ok: availableRooms.length > 0 && oversizedSubjects.length === 0,
+        detail:
+          availableRooms.length === 0
+            ? 'No classrooms are marked available.'
+            : oversizedSubjects.length > 0
+              ? `Largest available room holds ${maxRoomCap}, but ${oversizedSubjects.map((s) => s.subject_code).join(', ')} require up to ${maxEnrollment} seats.`
+              : `${availableRooms.length} rooms available (max capacity ${maxRoomCap} seats).`,
+      },
+      {
+        label: 'Hard Subject Constraints',
+        ok: true,
+        detail: `${constraints.length} custom date/time rules configured.`,
+      },
+    ]
+
+    const blockingIssues = items.slice(0, 3).filter((item) => !item.ok)
+    return { items, canGenerate: blockingIssues.length === 0 }
+  }, [config, subjects, classrooms, constraints])
+
+  const validateOptions = () => {
+    const errors = {}
+    const bt = Number(options.max_backtracks)
+    const to = Number(options.timeout_seconds)
+    if (!Number.isFinite(bt) || bt < 1 || bt > 1000000) {
+      errors.max_backtracks = 'Must be between 1 and 1,000,000.'
+    }
+    if (!Number.isFinite(to) || to < 5 || to > 300) {
+      errors.timeout_seconds = 'Timeout must be between 5 and 300 seconds.'
+    }
+    setOptionErrors(errors)
+    return Object.keys(errors).length === 0
   }
 
   const handleGenerate = async () => {
-    setStatus('running')
-    setProgress(0)
-    setCurrentStep(0)
-    setLog([])
+    if (!validateOptions()) return
+    setRunning(true)
+    setNotice(null)
     setResult(null)
-    setErrMsg('')
+    setLogs([])
+    setStageIndex(0)
 
-    addLog('🚀 Starting CSP backtracking solver…')
+    appendLog(
+      `Starting CSP Backtracking Search (${UNIVERSITY_INFO.shortName} • ${UNIVERSITY_INFO.sessionLabel})`,
+    )
+    appendLog(
+      `Heuristics: MRV=${options.use_mrv ? 'ON' : 'OFF'}, Degree=${options.use_degree ? 'ON' : 'OFF'}, LCV=${options.use_lcv ? 'ON' : 'OFF'}, Forward Checking=${options.use_forward_checking ? 'ON' : 'OFF'}`,
+    )
 
-    const stepsPromise = simulateSteps(STEPS.length)
-    const apiPromise   = generateTimetable({
-      use_mrv:              options.use_mrv,
-      use_degree:           options.use_degree,
-      use_lcv:              options.use_lcv,
-      use_forward_checking: options.use_forward_checking,
-      max_backtracks:       options.max_backtracks ? Number(options.max_backtracks) : null,
-      timeout_seconds:      Number(options.timeout_seconds) || 60,
-    })
+    const timer = window.setInterval(() => {
+      setStageIndex((prev) => (prev < PROGRESS_STAGES.length - 2 ? prev + 1 : prev))
+    }, 350)
 
     try {
-      await stepsPromise
-      const { data } = await apiPromise
+      const rawRes = await generateTimetable({
+        use_mrv: options.use_mrv,
+        use_degree: options.use_degree,
+        use_lcv: options.use_lcv,
+        use_forward_checking: options.use_forward_checking,
+        max_backtracks: Number(options.max_backtracks),
+        timeout_seconds: Number(options.timeout_seconds),
+      })
+      const res = rawRes?.data ?? rawRes
+      window.clearInterval(timer)
+      setStageIndex(PROGRESS_STAGES.length - 1)
+      setResult(res)
+      await loadReadiness()
 
-      if (data.status !== 'success') {
-        setErrMsg(data.message || `Solver failed with status: ${data.status}`)
-        addLog(`❌ ${data.message}`, 'error')
-        if (data.stats?.nodes_expanded !== undefined) {
-          addLog(
-            `📊 Nodes expanded: ${data.stats.nodes_expanded} | Backtracks: ${data.stats.backtracks} | Time: ${(data.stats.time_elapsed_ms / 1000).toFixed(2)}s`,
-            'warning',
-          )
-        }
-        setStatus('error')
-        setProgress(0)
-        return
-      }
+      const stats = res.stats || {}
+      appendLog(
+        `Solver completed with status="${res.status}" in ${(stats.time_elapsed_ms ?? 0).toFixed(1)} ms`,
+      )
+      appendLog(
+        `Nodes expanded: ${stats.nodes_expanded ?? 0}, Backtracks: ${stats.backtracks ?? 0}, Constraint checks: ${stats.constraint_checks ?? 0}, Domains pruned: ${stats.domains_pruned ?? 0}`,
+      )
 
-      setCurrentStep(STEPS.length)
-      setProgress(100)
-      addLog(`[Step 6] ${STEPS[5].label} — ${STEPS[5].desc}`)
-      addLog(`✅ ${data.message ?? 'Timetable generated!'}`, 'success')
-
-      if (data.stats) {
-        addLog(
-          `📊 Nodes expanded: ${data.stats.nodes_expanded} | Backtracks: ${data.stats.backtracks} | Domains pruned: ${data.stats.domains_pruned}`,
-          'info',
+      if (res.status === 'success') {
+        appendLog(
+          `Saved ${(res.entries ?? []).length} clash-free exam assignments (soft penalty: ${res.penalties?.total_penalty ?? 'N/A'}).`,
         )
-        addLog(`⏱  Time elapsed: ${(data.stats.time_elapsed_ms / 1000).toFixed(3)}s`, 'info')
+        setNotice({
+          tone: 'success',
+          title: 'Timetable generated successfully',
+          message: `Scheduled ${(res.entries ?? []).length} examinations with zero hard-constraint conflicts.`,
+        })
+      } else {
+        appendLog(`Infeasible / error: ${res.message || (res.errors ?? []).join('; ')}`)
+        setNotice({
+          tone: 'error',
+          title: 'Could not find a conflict-free timetable',
+          message: res.message || (res.errors ?? []).join('; ') || 'Check classroom capacities and exam window size.',
+        })
       }
-
-      if (data.penalties) {
-        addLog(
-          `🏆 Soft-constraint quality: ${data.penalties.quality ?? 'N/A'} (penalty: ${data.penalties.total_penalty?.toFixed(2) ?? '—'})`,
-          'info',
-        )
-      }
-
-      setResult(data)
-      setStatus('done')
-    } catch (e) {
-      setErrMsg(e.message)
-      addLog(`❌ Error: ${e.message}`, 'error')
-      setStatus('error')
-      setProgress(0)
+    } catch (err) {
+      window.clearInterval(timer)
+      setStageIndex(-1)
+      const msg = err?.response?.data?.detail || err.message
+      appendLog(`Error: ${msg}`)
+      setNotice({
+        tone: 'error',
+        title: 'Timetable generation failed',
+        message: msg,
+      })
+    } finally {
+      setRunning(false)
     }
-  }
-
-  const handleReset = () => {
-    setStatus('idle'); setProgress(0); setCurrentStep(0); setLog([]); setResult(null); setErrMsg('')
   }
 
   const handleOptimize = async () => {
-    setStatus('running')
-    setErrMsg('')
-    addLog('🔧 Running Hill-Climbing soft-constraint optimizer…')
+    setOptimizing(true)
+    setNotice(null)
+    appendLog('Running hill-climbing soft-constraint optimization (hard constraints preserved)...')
     try {
-      const { data } = await optimizeTimetable({ max_passes: 10 })
-      if (data.status !== 'success') {
-        setErrMsg(data.message || 'Optimization failed')
-        addLog(`❌ ${data.message}`, 'error')
-        setStatus('error')
-        return
-      }
-      setCurrentStep(STEPS.length)
-      setProgress(100)
-      addLog(`✅ ${data.message}`, 'success')
-      if (data.optimization) {
-        addLog(
-          `📉 Moves evaluated: ${data.optimization.moves_evaluated} | Accepted: ${data.optimization.moves_accepted} | Improvement: -${data.optimization.improvement}`,
-          'info',
-        )
-      }
-      setResult(data)
-      setStatus('done')
-    } catch (e) {
-      setErrMsg(e.message)
-      addLog(`❌ Error: ${e.message}`, 'error')
-      setStatus('error')
+      const rawRes = await optimizeTimetable({ max_passes: 10 })
+      const res = rawRes?.data ?? rawRes
+      setResult((prev) => ({ ...(prev || {}), ...res }))
+      await loadReadiness()
+      const opt = res.optimization || {}
+      appendLog(
+        `Optimization finished: penalty ${opt.penalty_before ?? '?'} -> ${opt.penalty_after ?? '?'} (${opt.improvement_pct ?? 0}% improvement, ${opt.moves_accepted ?? 0} moves accepted).`,
+      )
+      setNotice({
+        tone: 'success',
+        title: 'Timetable optimized',
+        message: `Soft-constraint penalty improved from ${opt.penalty_before ?? 0} to ${opt.penalty_after ?? 0} (${opt.improvement_pct ?? 0}% reduction).`,
+      })
+    } catch (err) {
+      const msg = err?.response?.data?.detail || err.message
+      appendLog(`Optimization error: ${msg}`)
+      setNotice({
+        tone: 'error',
+        title: 'Optimization failed',
+        message: msg,
+      })
+    } finally {
+      setOptimizing(false)
     }
   }
 
-  const logColors = {
-    info:    'text-slate-300',
-    success: 'text-emerald-400',
-    warning: 'text-amber-400',
-    error:   'text-rose-400',
+  const handleClear = async () => {
+    setClearing(true)
+    try {
+      await clearTimetable()
+      setResult(null)
+      setConfirmClear(false)
+      await loadReadiness()
+      appendLog('Cleared saved timetable entries.')
+      setNotice({
+        tone: 'info',
+        title: 'Timetable cleared',
+        message: 'All scheduled examination entries have been removed from SQLite.',
+      })
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'Failed to clear timetable',
+        message: err?.response?.data?.detail || err.message,
+      })
+    } finally {
+      setClearing(false)
+    }
   }
 
-  const toggleOpt = (key) => setOptions(o => ({ ...o, [key]: !o[key] }))
+  if (loading) return <PageSkeleton />
+
+  const stats = result?.stats || null
+  const penalties = result?.penalties || null
+  const optimization = result?.optimization || null
 
   return (
     <div className="space-y-6">
-      {/* Live database overview cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        {[
-          { label: 'Subjects to Schedule', value: summary.subjects ?? '…', icon: BookOpen },
-          { label: 'Available Rooms',      value: summary.availableRooms !== null ? `${summary.availableRooms} / ${summary.totalRooms}` : '…', icon: Building2 },
-          { label: 'Active Session',       value: summary.sessionName, icon: CalendarDays },
-          { label: 'Time Limit',           value: `${options.timeout_seconds}s`, icon: Clock },
-        ].map(({ label, value, icon: Icon }) => (
-          <div key={label} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex items-center gap-3">
-            <div className="bg-indigo-600 w-10 h-10 rounded-lg flex items-center justify-center shrink-0">
-              <Icon size={18} className="text-white"/>
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs text-slate-500 font-medium uppercase tracking-wider">{label}</p>
-              <p className="text-lg font-bold text-slate-800 truncate">{value}</p>
-            </div>
-          </div>
-        ))}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900 tracking-tight">Generate Timetable</h1>
+          <p className="text-sm text-slate-500 mt-0.5">
+            Run the custom Python CSP &amp; Backtracking solver for {UNIVERSITY_INFO.shortName} (
+            {UNIVERSITY_INFO.sessionLabel}).
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Badge tone={existingCount > 0 ? 'success' : 'neutral'}>
+            {existingCount} Scheduled Exams
+          </Badge>
+          {existingCount > 0 && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setConfirmClear(true)}
+              disabled={running || optimizing}
+            >
+              <Trash2 size={14} aria-hidden="true" /> Clear Timetable
+            </Button>
+          )}
+        </div>
       </div>
 
-      {/* Warning banner if DB missing prerequisites */}
-      {summary.subjects !== null && (summary.subjects === 0 || summary.availableRooms === 0 || !summary.configReady) && (
-        <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-wrap items-center gap-4">
-          <div className="flex-1 min-w-0">
-            <p className="font-semibold text-amber-800 text-sm">Database prerequisites incomplete</p>
-            <p className="text-xs text-amber-700 mt-0.5">
-              Load the sample dataset (50 students, 20 subjects, 8 classrooms, exam configuration) or add your own data before generating.
-            </p>
-          </div>
-          <button onClick={handleLoadSample} disabled={seeding}
-            className="flex items-center gap-2 px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:bg-amber-300 text-white text-xs font-semibold rounded-lg transition-colors">
-            {seeding ? <Loader2 size={14} className="animate-spin"/> : <Sparkles size={14}/>}
-            Load Sample Data
-          </button>
-        </div>
+      {notice && (
+        <Alert tone={notice.tone} title={notice.title} onDismiss={() => setNotice(null)}>
+          {notice.message}
+        </Alert>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Controls */}
-        <div className="bg-white rounded-xl border border-slate-200 shadow-sm">
-          <div className="p-4 border-b border-slate-100">
-            <h3 className="font-semibold text-slate-800">Algorithm Options</h3>
-            <p className="text-xs text-slate-500 mt-0.5">Configure heuristics before running the pure-Python CSP solver</p>
-          </div>
-          <div className="p-4 space-y-3">
-            {[
-              { key: 'use_mrv',              label: 'MRV Heuristic',    desc: 'Minimum Remaining Values — pick most constrained exam first', color: 'bg-indigo-100 text-indigo-700' },
-              { key: 'use_degree',           label: 'Degree Heuristic', desc: 'Tie-break by number of unassigned conflicting exams',         color: 'bg-cyan-100 text-cyan-700' },
-              { key: 'use_lcv',              label: 'LCV Heuristic',    desc: 'Least Constraining Value — try least disruptive slot first',  color: 'bg-violet-100 text-violet-700' },
-              { key: 'use_forward_checking', label: 'Forward Checking', desc: 'Prune neighbours’ domains after each assignment',             color: 'bg-emerald-100 text-emerald-700' },
-            ].map(({ key, label, desc, color }) => (
-              <label key={key} className="flex items-center justify-between gap-3 p-3 rounded-lg border border-slate-100 hover:bg-slate-50 cursor-pointer">
-                <div>
-                  <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${color}`}>{label}</span>
-                  <p className="text-xs text-slate-500 mt-1">{desc}</p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={options[key]}
-                  disabled={status === 'running'}
-                  onChange={() => toggleOpt(key)}
-                  className="w-4 h-4 accent-indigo-600 shrink-0"
-                />
-              </label>
-            ))}
-
-            <div className="grid grid-cols-2 gap-3 pt-1">
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">Max Backtracks</label>
-                <input
-                  type="number" min={10} max={1000000}
-                  value={options.max_backtracks}
-                  disabled={status === 'running'}
-                  onChange={e => setOptions(o => ({ ...o, max_backtracks: e.target.value }))}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">Timeout (seconds)</label>
-                <input
-                  type="number" min={5} max={300}
-                  value={options.timeout_seconds}
-                  disabled={status === 'running'}
-                  onChange={e => setOptions(o => ({ ...o, timeout_seconds: +e.target.value }))}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-3 pt-2">
-              <button onClick={handleGenerate} disabled={status === 'running'}
-                className="flex-1 min-w-[160px] flex items-center justify-center gap-2 py-3 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white font-bold rounded-lg transition-colors text-sm">
-                {status === 'running'
-                  ? <><div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"/> Running…</>
-                  : <><Zap size={16}/> Generate Timetable</>}
-              </button>
-              <button onClick={handleOptimize} disabled={status === 'running'}
-                className="flex items-center justify-center gap-2 px-4 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-bold rounded-lg transition-colors text-sm">
-                <Sparkles size={15}/> Optimize Timetable
-              </button>
-              <button onClick={handleReset} disabled={status === 'running'}
-                className="p-3 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors text-slate-500" title="Reset">
-                <RotateCcw size={16}/>
-              </button>
-            </div>
-
-            {status === 'error' && (
-              <div className="flex items-start gap-2 bg-rose-50 border border-rose-200 rounded-lg p-3">
-                <XCircle size={16} className="text-rose-600 shrink-0 mt-0.5"/>
-                <p className="text-sm text-rose-700">{errMsg}</p>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Progress + steps */}
-        <div className="bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col">
-          <div className="p-4 border-b border-slate-100">
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="font-semibold text-slate-800">Generation Progress</h3>
-              <span className={`text-xs font-bold px-2.5 py-1 rounded-full ${
-                status === 'done'    ? 'bg-emerald-100 text-emerald-700' :
-                status === 'running' ? 'bg-indigo-100 text-indigo-700'   :
-                status === 'error'   ? 'bg-rose-100 text-rose-700'       :
-                                       'bg-slate-100 text-slate-500'
-              }`}>{status.toUpperCase()}</span>
-            </div>
-            <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden">
-              <div className={`h-full rounded-full transition-all duration-500 ${
-                status === 'done'  ? 'bg-emerald-500' :
-                status === 'error' ? 'bg-rose-500'    : 'bg-indigo-600'
-              }`} style={{ width: `${progress}%` }}/>
-            </div>
-            <p className="text-xs text-slate-500 mt-1 text-right">{progress}% complete</p>
-          </div>
-
-          <div className="p-4 space-y-2 max-h-56 overflow-y-auto">
-            {STEPS.map((s, i) => {
-              const Icon = STEP_ICONS[i]
-              return (
-                <div key={s.id} className={`flex items-center gap-3 p-2.5 rounded-lg transition-all ${
-                  currentStep > i     ? 'bg-emerald-50' :
-                  currentStep === i+1 ? 'bg-indigo-50 border border-indigo-100' : 'opacity-40'
-                }`}>
-                  {currentStep > i
-                    ? <CheckCircle size={15} className="text-emerald-500 shrink-0"/>
-                    : currentStep === i+1
-                    ? <Loader2 size={15} className="text-indigo-600 animate-spin shrink-0"/>
-                    : <Icon size={15} className="text-slate-400 shrink-0"/>}
-                  <div>
-                    <p className="text-xs font-semibold text-slate-700">{s.label}</p>
-                    <p className="text-xs text-slate-500">{s.desc}</p>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <Card className="lg:col-span-2">
+          <CardHeader
+            title="CSP Solver Configuration & Heuristics"
+            description="Toggle search heuristics and resource limits before invoking Backtracking Search."
+          />
+          <CardBody className="space-y-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {[
+                {
+                  key: 'use_mrv',
+                  label: 'Minimum Remaining Values (MRV)',
+                  desc: 'Selects the unassigned exam with the smallest valid domain first.',
+                },
+                {
+                  key: 'use_degree',
+                  label: 'Degree Heuristic Tie-Breaker',
+                  desc: 'Breaks MRV ties by prioritizing exams sharing students with the most unassigned exams.',
+                },
+                {
+                  key: 'use_lcv',
+                  label: 'Least Constraining Value (LCV)',
+                  desc: 'Orders candidate slot-room pairs to leave the maximum flexibility for neighbors.',
+                },
+                {
+                  key: 'use_forward_checking',
+                  label: 'Forward Checking',
+                  desc: 'Prunes conflicting options from neighboring domains after each assignment.',
+                },
+              ].map((item) => (
+                <label
+                  key={item.key}
+                  className="flex items-start gap-3 p-3.5 rounded-lg border border-slate-200 hover:border-slate-300 bg-slate-50/50 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={options[item.key]}
+                    onChange={(e) => setOptions({ ...options, [item.key]: e.target.checked })}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-950 focus:ring-blue-900"
+                  />
+                  <div className="min-w-0">
+                    <span className="block text-sm font-medium text-slate-900">{item.label}</span>
+                    <span className="block text-xs text-slate-500 mt-0.5">{item.desc}</span>
                   </div>
-                </div>
-              )
-            })}
-          </div>
-
-          {/* Console */}
-          {log.length > 0 && (
-            <div className="p-4 border-t border-slate-100 mt-auto">
-              <p className="text-xs font-semibold text-slate-500 mb-2">Console Output</p>
-              <div ref={logRef} className="bg-slate-900 rounded-lg p-3 max-h-36 overflow-y-auto font-mono text-xs space-y-1">
-                {log.map((l, i) => (
-                  <p key={i} className={logColors[l.type]}>
-                    <span className="text-slate-600">[{l.time}]</span> {l.msg}
-                  </p>
-                ))}
-              </div>
+                </label>
+              ))}
             </div>
-          )}
-        </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <Input
+                label="Max Backtracks Limit"
+                type="number"
+                min={1}
+                max={1000000}
+                value={options.max_backtracks}
+                onChange={(e) => setOptions({ ...options, max_backtracks: e.target.value })}
+                error={optionErrors.max_backtracks}
+                hint="Upper bound on search backtracks before aborting."
+              />
+              <Input
+                label="Solver Timeout (seconds)"
+                type="number"
+                min={5}
+                max={300}
+                value={options.timeout_seconds}
+                onChange={(e) => setOptions({ ...options, timeout_seconds: e.target.value })}
+                error={optionErrors.timeout_seconds}
+                hint="CPU wall-clock timeout (5–300 seconds)."
+              />
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  onClick={handleGenerate}
+                  loading={running}
+                  disabled={!readiness.canGenerate || optimizing}
+                >
+                  <Play size={15} aria-hidden="true" />
+                  {running ? 'Solving CSP...' : 'Generate Timetable'}
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={handleOptimize}
+                  loading={optimizing}
+                  disabled={running || existingCount === 0}
+                >
+                  <Sparkles size={15} aria-hidden="true" />
+                  {optimizing ? 'Optimizing...' : 'Optimize Existing'}
+                </Button>
+              </div>
+              <Link
+                to="/ai-visualization"
+                className="text-xs font-medium text-blue-950 hover:underline inline-flex items-center gap-1"
+              >
+                Inspect AI Trace <ArrowRight size={13} aria-hidden="true" />
+              </Link>
+            </div>
+          </CardBody>
+        </Card>
+
+        <Card>
+          <CardHeader
+            title="Pre-Generation Readiness"
+            description="All hard prerequisites checked from database."
+          />
+          <CardBody className="space-y-3">
+            {readiness.items.map((item) => (
+              <div
+                key={item.label}
+                className="flex items-start gap-2.5 p-3 rounded-md border border-slate-200 bg-slate-50/70"
+              >
+                {item.ok ? (
+                  <CheckCircle2 size={16} className="text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <AlertTriangle size={16} className="text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-900">{item.label}</p>
+                  <p className="text-xs text-slate-600 mt-0.5">{item.detail}</p>
+                </div>
+              </div>
+            ))}
+            {!readiness.canGenerate && (
+              <Alert tone="warning" title="Action required">
+                Resolve the highlighted prerequisites in Exam Config, Subjects, or Classrooms before running.
+              </Alert>
+            )}
+          </CardBody>
+        </Card>
       </div>
 
-      {/* Result banner */}
-      {status === 'done' && result && (
-        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="bg-emerald-500 w-12 h-12 rounded-xl flex items-center justify-center shrink-0">
-              <CheckCircle size={24} className="text-white"/>
+      {(running || stageIndex >= 0) && (
+        <Card>
+          <CardHeader
+            title="Execution Progress & Engine Output"
+            description="Real-time status of the Python Backtracking solver."
+          />
+          <CardBody className="space-y-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs text-slate-600">
+                <span>
+                  {running
+                    ? PROGRESS_STAGES[Math.max(0, stageIndex)]
+                    : result?.status === 'success'
+                      ? 'Completed all stages'
+                      : 'Execution halted'}
+                </span>
+                <span className="tabular-nums font-medium">
+                  {Math.round(((Math.max(0, stageIndex) + 1) / PROGRESS_STAGES.length) * 100)}%
+                </span>
+              </div>
+              <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    result?.status === 'error' || result?.status === 'failed'
+                      ? 'bg-red-700'
+                      : 'bg-blue-950'
+                  }`}
+                  style={{
+                    width: `${Math.round(((Math.max(0, stageIndex) + 1) / PROGRESS_STAGES.length) * 100)}%`,
+                  }}
+                />
+              </div>
             </div>
-            <div>
-              <h4 className="font-bold text-emerald-800">
-                {result.optimization ? 'Timetable Optimized Successfully!' : 'Timetable Generated Successfully!'}
-              </h4>
-              <p className="text-sm text-emerald-700">
-                {result.entries?.length ?? 0} exams scheduled
-                {result.optimization
-                  ? ` · Penalty ${result.optimization.penalty_before} → ${result.optimization.penalty_after} (-${result.optimization.improvement_pct}%)`
-                  : result.stats?.time_elapsed_ms !== undefined
-                  ? ` · ${result.stats.backtracks} backtracks · ${(result.stats.time_elapsed_ms / 1000).toFixed(2)}s`
-                  : ''}
-                {result.penalties?.quality ? ` · Quality: ${result.penalties.quality.toUpperCase()}` : ''}
-              </p>
-            </div>
-            <div className="ml-auto flex flex-wrap gap-2">
-              <button onClick={() => navigate('/analytics')}
-                className="px-4 py-2 bg-white border border-emerald-300 hover:bg-emerald-100 text-emerald-800 text-sm font-semibold rounded-lg transition-colors">
-                Optimization Charts
-              </button>
-              <button onClick={() => navigate('/ai-visualization')}
-                className="px-4 py-2 bg-white border border-emerald-300 hover:bg-emerald-100 text-emerald-800 text-sm font-semibold rounded-lg transition-colors">
-                Visualize Search Trace
-              </button>
-              <button onClick={() => navigate('/timetable')}
-                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg transition-colors">
-                View Timetable →
-              </button>
-            </div>
+
+            {logs.length > 0 && (
+              <pre
+                aria-label="Solver execution log"
+                className="bg-slate-950 text-slate-100 text-xs font-mono p-4 rounded-lg overflow-x-auto max-h-52 leading-relaxed"
+              >
+                {logs.join('\n')}
+              </pre>
+            )}
+          </CardBody>
+        </Card>
+      )}
+
+      {stats && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <StatTile
+              label="Scheduled Exams"
+              value={result?.entries?.length ?? existingCount}
+              meta={stats.solution_found ? 'Valid clash-free assignment' : 'No solution found'}
+              icon={CalendarDays}
+            />
+            <StatTile
+              label="Nodes Explored"
+              value={stats.nodes_expanded ?? 0}
+              meta={`${stats.assignments_made ?? 0} total assignments`}
+              icon={Cpu}
+            />
+            <StatTile
+              label="Backtracks"
+              value={stats.backtracks ?? 0}
+              meta={`${stats.domains_pruned ?? 0} values pruned`}
+            />
+            <StatTile
+              label="Execution Time"
+              value={`${(stats.time_elapsed_ms ?? 0).toFixed(1)} ms`}
+              meta={`${stats.constraint_checks ?? 0} constraint checks`}
+            />
           </div>
 
-          {result.stats && (
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              {[
-                { label: 'Nodes Expanded',  value: result.stats.nodes_expanded },
-                { label: 'Backtracks',      value: result.stats.backtracks },
-                { label: 'Domains Pruned',  value: result.stats.domains_pruned },
-                { label: 'Time Elapsed',    value: `${(result.stats.time_elapsed_ms / 1000).toFixed(2)}s` },
-              ].map(({ label, value }) => (
-                <div key={label} className="bg-white rounded-lg p-3 border border-emerald-100">
-                  <p className="text-xs text-slate-500 font-medium">{label}</p>
-                  <p className="text-xl font-bold text-slate-800">{value}</p>
+          {penalties && (
+            <Card>
+              <CardHeader
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    Soft-Constraint Penalty Summary
+                    <Tooltip
+                      label="About soft-constraint penalties"
+                      text="All hard constraints remain 100% satisfied. Lower soft-constraint penalty scores reflect balanced exam days, comfortable student gaps, and well-sized rooms."
+                    />
+                  </span>
+                }
+                action={
+                  <div className="flex items-center gap-2">
+                    <Link to="/timetable">
+                      <Button size="sm">View Timetable</Button>
+                    </Link>
+                    <Link to="/conflicts">
+                      <Button variant="secondary" size="sm">
+                        Audit Conflicts
+                      </Button>
+                    </Link>
+                  </div>
+                }
+              />
+              <CardBody>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+                  {[
+                    { label: 'Total Penalty', val: penalties.total_penalty ?? optimization?.penalty_after ?? 0 },
+                    { label: 'Same-Day / Gap', val: penalties.gap_penalty ?? penalties.student_gap_penalty ?? 0 },
+                    { label: 'Consecutive Days', val: penalties.consecutive_day_penalty ?? 0 },
+                    { label: 'Daily Overload', val: penalties.daily_load_penalty ?? 0 },
+                    { label: 'Room Waste', val: penalties.room_waste_penalty ?? penalties.capacity_waste_penalty ?? 0 },
+                    { label: 'Early / Late Slots', val: penalties.early_late_penalty ?? 0 },
+                  ].map((p) => (
+                    <div key={p.label} className="p-3 rounded-md border border-slate-200 bg-slate-50">
+                      <p className="text-slate-500">{p.label}</p>
+                      <p className="text-base font-semibold text-slate-900 tabular-nums mt-1">
+                        {typeof p.val === 'number' ? p.val.toFixed(1) : p.val}
+                      </p>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
-
-          {result.penalties && result.penalties.total_penalty !== undefined && (
-            <div className="grid grid-cols-2 md:grid-cols-6 gap-2">
-              {[
-                { label: 'Total Penalty',    value: result.penalties.total_penalty },
-                { label: 'Gap Penalty',      value: result.penalties.gap_penalty },
-                { label: 'Daily Overload',   value: result.penalties.daily_overload_penalty },
-                { label: 'Distribution',     value: result.penalties.distribution_penalty },
-                { label: 'Capacity Waste',   value: result.penalties.capacity_waste_penalty },
-                { label: 'Time Preference',  value: result.penalties.time_preference_penalty },
-              ].map(({ label, value }) => (
-                <div key={label} className="bg-white/80 rounded-lg px-3 py-2 border border-emerald-100">
-                  <p className="text-[11px] text-slate-500 font-medium">{label}</p>
-                  <p className="text-sm font-bold text-slate-800">{value}</p>
-                </div>
-              ))}
-            </div>
+              </CardBody>
+            </Card>
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmClear}
+        title="Clear Current Timetable"
+        message="This will remove all generated timetable entries from the database. Student, subject, and classroom records will remain intact."
+        confirmLabel="Clear Timetable"
+        loading={clearing}
+        onConfirm={handleClear}
+        onCancel={() => setConfirmClear(false)}
+      />
     </div>
   )
 }

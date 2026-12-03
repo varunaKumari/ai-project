@@ -1,373 +1,700 @@
-import { useEffect, useState } from 'react'
-import { Calendar, Clock, Save, Loader2, AlertCircle, CheckCircle, RefreshCw, Plus, Trash2, Lock } from 'lucide-react'
-import { useApi } from '../hooks/useApi'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Calendar, Clock, Plus, RotateCcw, Save, ShieldCheck, Trash2 } from 'lucide-react'
 import {
-  getConfiguration, saveConfiguration, getSubjects,
-  getConstraints, createConstraint, deleteConstraint,
+  createConstraint,
+  deleteConstraint,
+  getConfiguration,
+  getConstraints,
+  getSubjects,
+  saveConfiguration,
 } from '../api/client'
-import { formatDateDDMMYYYY } from '../utils/formatters'
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  ConfirmDialog,
+  EmptyState,
+  Input,
+  PageSkeleton,
+  Select,
+  TableContainer,
+  Td,
+  Th,
+  Tooltip,
+} from '../components/ui'
+import {
+  UNIVERSITY_INFO,
+  formatDateDDMMYYYY,
+  formatDateTimeIST,
+} from '../utils/formatters'
 
-const DEFAULTS = {
-  session_name:   'Academic Session 2026',
-  start_date:     '2026-05-04',
-  end_date:       '2026-05-18',
-  start_time:     '08:00',
-  end_time:       '18:00',
-  slot_duration:  120,
+const DEFAULT_FORM = {
+  session_name: UNIVERSITY_INFO.sessionLabel,
+  start_date: '2026-05-11',
+  end_date: '2026-05-22',
+  start_time: '09:00',
+  end_time: '17:00',
+  slot_duration: 120,
   break_duration: 30,
 }
 
 const CONSTRAINT_LABELS = {
-  must_be_on:     'Fixed Date (Must Be On)',
-  not_on:         'Blackout Date (Not On)',
-  preferred_time: 'Fixed Start Time',
+  must_be_on: { label: 'Fixed Date / Time', tone: 'info' },
+  not_on: { label: 'Blocked Date', tone: 'warning' },
+  preferred_time: { label: 'Fixed Start Time', tone: 'neutral' },
+  preferred_room: { label: 'Preferred Room', tone: 'neutral' },
+  no_clashes: { label: 'No Clashes', tone: 'success' },
+}
+
+function toMinutes(hhmm) {
+  if (!hhmm || !hhmm.includes(':')) return NaN
+  const [h, m] = hhmm.split(':').map(Number)
+  return h * 60 + m
+}
+
+function fromMinutes(total) {
+  const h = Math.floor(total / 60)
+  const m = total % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
+
+function computeDailySlots(startTime, endTime, slotDuration, breakDuration) {
+  const startMin = toMinutes(startTime)
+  const endMin = toMinutes(endTime)
+  const dur = Number(slotDuration)
+  const brk = Number(breakDuration)
+  if (!Number.isFinite(startMin) || !Number.isFinite(endMin) || dur < 30 || brk < 0) return []
+  if (endMin <= startMin) return []
+
+  const slots = []
+  let cur = startMin
+  while (cur + dur <= endMin && slots.length < 12) {
+    slots.push({
+      start: fromMinutes(cur),
+      end: fromMinutes(cur + dur),
+      session: cur < 12 * 60 ? 'Morning' : cur < 16 * 60 ? 'Afternoon' : 'Evening',
+    })
+    cur += dur + brk
+  }
+  return slots
+}
+
+function countDaysInclusive(startDate, endDate) {
+  if (!startDate || !endDate || endDate < startDate) return 0
+  const s = new Date(`${startDate}T00:00:00Z`)
+  const e = new Date(`${endDate}T00:00:00Z`)
+  const diff = Math.round((e - s) / 86400000) + 1
+  return Number.isFinite(diff) && diff > 0 ? diff : 0
 }
 
 export default function ExamConfigPage() {
-  const { data: configs, loading, error, refetch } = useApi(getConfiguration)
-  const { data: subjects }                         = useApi(getSubjects)
-  const { data: constraints, refetch: refetchConstraints } = useApi(getConstraints)
+  const [configs, setConfigs] = useState([])
+  const [constraints, setConstraints] = useState([])
+  const [subjects, setSubjects] = useState([])
+  const [loading, setLoading] = useState(true)
 
-  const [form, setForm]     = useState(DEFAULTS)
-  const [saving, setSaving] = useState(false)
-  const [saveMsg, setSaveMsg] = useState(null)
+  const [form, setForm] = useState(DEFAULT_FORM)
+  const [formErrors, setFormErrors] = useState({})
+  const [savingConfig, setSavingConfig] = useState(false)
 
-  const [newConstraint, setNewConstraint] = useState({
-    subject_id:      '',
+  const [constraintForm, setConstraintForm] = useState({
+    subject_id: '',
     constraint_type: 'must_be_on',
-    required_date:   '2026-05-06',
-    required_time:   '',
-    description:     '',
+    required_date: '',
+    required_time: '',
+    description: '',
   })
-  const [addingConstraint, setAddingConstraint] = useState(false)
-  const [constraintErr, setConstraintErr]       = useState('')
+  const [constraintErrors, setConstraintErrors] = useState({})
+  const [savingConstraint, setSavingConstraint] = useState(false)
 
-  useEffect(() => {
-    if (configs?.length > 0) {
-      const c = configs[0]
-      setForm({
-        session_name:   c.session_name,
-        start_date:     c.start_date,
-        end_date:       c.end_date,
-        start_time:     c.start_time,
-        end_time:       c.end_time,
-        slot_duration:  c.slot_duration,
-        break_duration: c.break_duration,
-      })
-    }
-  }, [configs])
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [deletingConstraint, setDeletingConstraint] = useState(false)
+  const [notice, setNotice] = useState(null)
 
-  useEffect(() => {
-    if (subjects?.length > 0 && !newConstraint.subject_id) {
-      setNewConstraint(prev => ({ ...prev, subject_id: String(subjects[0].id) }))
-    }
-  }, [subjects, newConstraint.subject_id])
-
-  const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
-
-  const handleSave = async (e) => {
-    e.preventDefault()
-    if (form.end_date < form.start_date) {
-      setSaveMsg({ type: 'error', text: 'End date must be on or after Start date.' })
-      return
-    }
-    if (form.end_time <= form.start_time) {
-      setSaveMsg({ type: 'error', text: 'Day end time must be after Day start time.' })
-      return
-    }
-    setSaving(true); setSaveMsg(null)
+  const loadData = useCallback(async () => {
     try {
-      await saveConfiguration(form)
-      await refetch()
-      setSaveMsg({ type: 'success', text: 'Configuration saved successfully!' })
-    } catch (e) {
-      setSaveMsg({ type: 'error', text: e.message })
+      const [cfgRes, cstRes, subjRes] = await Promise.all([
+        getConfiguration(),
+        getConstraints(),
+        getSubjects(),
+      ])
+      const cfgList = cfgRes?.data ?? cfgRes ?? []
+      const cstList = cstRes?.data ?? cstRes ?? []
+      const subjList = subjRes?.data ?? subjRes ?? []
+      const sortedCfgs = [...cfgList].sort((a, b) => b.id - a.id)
+      setConfigs(sortedCfgs)
+      setConstraints(cstList)
+      setSubjects(subjList)
+      if (sortedCfgs.length > 0) {
+        const active = sortedCfgs[0]
+        setForm({
+          session_name: active.session_name || UNIVERSITY_INFO.sessionLabel,
+          start_date: active.start_date,
+          end_date: active.end_date,
+          start_time: active.start_time,
+          end_time: active.end_time,
+          slot_duration: active.slot_duration,
+          break_duration: active.break_duration,
+        })
+      }
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'Failed to load configuration',
+        message: err?.response?.data?.detail || err.message,
+      })
     } finally {
-      setSaving(false)
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    loadData()
+  }, [loadData])
+
+  const dailySlots = useMemo(
+    () => computeDailySlots(form.start_time, form.end_time, form.slot_duration, form.break_duration),
+    [form.start_time, form.end_time, form.slot_duration, form.break_duration],
+  )
+
+  const examDaysCount = useMemo(
+    () => countDaysInclusive(form.start_date, form.end_date),
+    [form.start_date, form.end_date],
+  )
+
+  const subjectMap = useMemo(() => {
+    const map = new Map()
+    subjects.forEach((s) => map.set(s.id, s))
+    return map
+  }, [subjects])
+
+  const validateConfig = () => {
+    const errors = {}
+    if (!form.session_name.trim()) {
+      errors.session_name = 'Session name is required.'
+    }
+    if (!form.start_date) {
+      errors.start_date = 'Start date is required.'
+    }
+    if (!form.end_date) {
+      errors.end_date = 'End date is required.'
+    } else if (form.start_date && form.end_date < form.start_date) {
+      errors.end_date = 'End date must be on or after the start date.'
+    }
+
+    const sMin = toMinutes(form.start_time)
+    const eMin = toMinutes(form.end_time)
+    if (!Number.isFinite(sMin)) errors.start_time = 'Valid start time (HH:MM) is required.'
+    if (!Number.isFinite(eMin)) {
+      errors.end_time = 'Valid end time (HH:MM) is required.'
+    } else if (Number.isFinite(sMin) && eMin <= sMin) {
+      errors.end_time = 'End time must be after daily start time.'
+    }
+
+    const dur = Number(form.slot_duration)
+    if (!Number.isFinite(dur) || dur < 30 || dur > 480) {
+      errors.slot_duration = 'Slot duration must be between 30 and 480 minutes.'
+    } else if (Number.isFinite(sMin) && Number.isFinite(eMin) && eMin - sMin < dur) {
+      errors.slot_duration = 'Slot duration exceeds the daily examination window.'
+    }
+
+    const brk = Number(form.break_duration)
+    if (!Number.isFinite(brk) || brk < 0 || brk > 120) {
+      errors.break_duration = 'Break duration must be between 0 and 120 minutes.'
+    }
+
+    setFormErrors(errors)
+    return Object.keys(errors).length === 0
+  }
+
+  const handleSaveConfig = async (e) => {
+    e.preventDefault()
+    if (!validateConfig()) return
+    setSavingConfig(true)
+    setNotice(null)
+    try {
+      await saveConfiguration({
+        session_name: form.session_name.trim(),
+        start_date: form.start_date,
+        end_date: form.end_date,
+        start_time: form.start_time,
+        end_time: form.end_time,
+        slot_duration: Number(form.slot_duration),
+        break_duration: Number(form.break_duration),
+      })
+      await loadData()
+      setNotice({
+        tone: 'success',
+        title: 'Exam configuration saved',
+        message: `Active window updated to ${formatDateDDMMYYYY(form.start_date)} – ${formatDateDDMMYYYY(form.end_date)} (${dailySlots.length} daily IST slots).`,
+      })
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'Could not save configuration',
+        message: err?.response?.data?.detail || err.message,
+      })
+    } finally {
+      setSavingConfig(false)
     }
   }
 
   const handleAddConstraint = async (e) => {
     e.preventDefault()
-    if (!newConstraint.subject_id) return
-    setAddingConstraint(true); setConstraintErr('')
+    const errors = {}
+    if (!constraintForm.subject_id) {
+      errors.subject_id = 'Select a subject.'
+    }
+    if (
+      (constraintForm.constraint_type === 'must_be_on' || constraintForm.constraint_type === 'not_on') &&
+      !constraintForm.required_date
+    ) {
+      errors.required_date = 'Date is required for this constraint type.'
+    }
+    if (constraintForm.constraint_type === 'preferred_time' && !constraintForm.required_time) {
+      errors.required_time = 'Time is required for a fixed start time rule.'
+    }
+    if (
+      constraintForm.required_date &&
+      form.start_date &&
+      form.end_date &&
+      (constraintForm.required_date < form.start_date || constraintForm.required_date > form.end_date)
+    ) {
+      errors.required_date = `Date must lie within ${formatDateDDMMYYYY(form.start_date)} – ${formatDateDDMMYYYY(form.end_date)}.`
+    }
+
+    setConstraintErrors(errors)
+    if (Object.keys(errors).length > 0) return
+
+    setSavingConstraint(true)
+    setNotice(null)
     try {
-      const payload = {
-        subject_id:      Number(newConstraint.subject_id),
-        constraint_type: newConstraint.constraint_type,
-        required_date:   newConstraint.constraint_type === 'preferred_time' ? null : (newConstraint.required_date || null),
-        required_time:   newConstraint.constraint_type === 'preferred_time' ? (newConstraint.required_time || '08:00') : null,
-        description:     newConstraint.description || null,
-      }
-      await createConstraint(payload)
-      setNewConstraint(prev => ({ ...prev, description: '' }))
-      await refetchConstraints()
+      await createConstraint({
+        subject_id: Number(constraintForm.subject_id),
+        constraint_type: constraintForm.constraint_type,
+        required_date: constraintForm.required_date || null,
+        required_time: constraintForm.required_time || null,
+        description: constraintForm.description.trim() || null,
+      })
+      setConstraintForm({
+        subject_id: '',
+        constraint_type: 'must_be_on',
+        required_date: '',
+        required_time: '',
+        description: '',
+      })
+      await loadData()
+      setNotice({
+        tone: 'success',
+        title: 'Scheduling constraint added',
+        message: 'The CSP domain builder will enforce this rule during timetable generation.',
+      })
     } catch (err) {
-      setConstraintErr(err.message)
+      setNotice({
+        tone: 'error',
+        title: 'Failed to add constraint',
+        message: err?.response?.data?.detail || err.message,
+      })
     } finally {
-      setAddingConstraint(false)
+      setSavingConstraint(false)
     }
   }
 
-  const handleDeleteConstraint = async (id) => {
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return
+    setDeletingConstraint(true)
     try {
-      await deleteConstraint(id)
-      await refetchConstraints()
+      await deleteConstraint(deleteTarget.id)
+      setDeleteTarget(null)
+      await loadData()
+      setNotice({
+        tone: 'info',
+        title: 'Constraint removed',
+        message: 'Re-generate the timetable to apply updated domains.',
+      })
     } catch (err) {
-      alert(err.message)
+      setNotice({
+        tone: 'error',
+        title: 'Delete failed',
+        message: err?.response?.data?.detail || err.message,
+      })
+    } finally {
+      setDeletingConstraint(false)
     }
   }
 
-  if (loading) return <div className="flex items-center justify-center h-64"><Loader2 size={32} className="animate-spin text-indigo-600"/></div>
-
-  if (error) return (
-    <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 flex items-center gap-3">
-      <AlertCircle size={20} className="text-rose-600 shrink-0"/>
-      <div>
-        <p className="font-semibold text-rose-700">Failed to load configuration</p>
-        <p className="text-sm text-rose-600">{error}</p>
-        <button onClick={refetch} className="mt-2 text-xs text-rose-600 underline">Retry</button>
-      </div>
-    </div>
-  )
-
-  const latestConfig = configs?.[0]
-  const subjectMap = Object.fromEntries((subjects ?? []).map(s => [s.id, s]))
+  if (loading) return <PageSkeleton />
 
   return (
     <div className="space-y-6">
-      {/* Header cards — from latest saved config */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {[
-          { label: 'Exam Session',        value: latestConfig?.session_name ?? '—' },
-          { label: 'Session Start (IST)', value: formatDateDDMMYYYY(latestConfig?.start_date) },
-          { label: 'Session End (IST)',   value: formatDateDDMMYYYY(latestConfig?.end_date) },
-        ].map(({ label, value }) => (
-          <div key={label} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex items-center gap-3">
-            <div className="bg-indigo-600 w-10 h-10 rounded-lg flex items-center justify-center">
-              <Calendar size={18} className="text-white"/>
-            </div>
-            <div>
-              <p className="text-xs text-slate-500 font-medium uppercase tracking-wider">{label}</p>
-              <p className="font-bold text-slate-800">{value}</p>
-            </div>
-          </div>
-        ))}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900 tracking-tight">Exam Configuration</h1>
+          <p className="text-sm text-slate-500 mt-0.5">
+            Define examination dates, daily IST time windows, and subject-level hard constraints for{' '}
+            {UNIVERSITY_INFO.shortName}.
+          </p>
+        </div>
+        <Badge tone="info">{UNIVERSITY_INFO.timezoneLabel}</Badge>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Configuration form */}
-        <div className="bg-white rounded-xl border border-slate-200 shadow-sm">
-          <div className="p-4 border-b border-slate-100 flex items-center justify-between">
-            <div>
-              <h3 className="font-semibold text-slate-800">Exam Session Settings</h3>
-              <p className="text-xs text-slate-500 mt-0.5">Configure the exam period and time slots</p>
-            </div>
-            <button onClick={refetch} className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-all">
-              <RefreshCw size={14}/>
-            </button>
-          </div>
-          <form onSubmit={handleSave} className="p-4 space-y-4">
-            {saveMsg && (
-              <div className={`flex items-center gap-2 text-sm px-3 py-2 rounded-lg border ${
-                saveMsg.type === 'success'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                  : 'bg-rose-50 border-rose-200 text-rose-700'
-              }`}>
-                {saveMsg.type === 'success' ? <CheckCircle size={14}/> : <AlertCircle size={14}/>}
-                {saveMsg.text}
-              </div>
-            )}
-            <div>
-              <label className="text-xs font-semibold text-slate-600 block mb-1">Session Name</label>
-              <input value={form.session_name} onChange={e => set('session_name', e.target.value)}
-                className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">Start Date</label>
-                <input type="date" required value={form.start_date} onChange={e => set('start_date', e.target.value)}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-              </div>
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">End Date</label>
-                <input type="date" required value={form.end_date} onChange={e => set('end_date', e.target.value)}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">Day Start Time</label>
-                <input type="time" required value={form.start_time} onChange={e => set('start_time', e.target.value)}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-              </div>
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">Day End Time</label>
-                <input type="time" required value={form.end_time} onChange={e => set('end_time', e.target.value)}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">Slot Duration (min)</label>
-                <input type="number" min={30} max={480} value={form.slot_duration} onChange={e => set('slot_duration', +e.target.value)}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-              </div>
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">Break Duration (min)</label>
-                <input type="number" min={0} max={120} value={form.break_duration} onChange={e => set('break_duration', +e.target.value)}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-              </div>
-            </div>
-            <button type="submit" disabled={saving}
-              className="w-full py-2.5 bg-indigo-600 text-white text-sm font-semibold rounded-lg hover:bg-indigo-700 disabled:bg-slate-300 flex items-center justify-center gap-2 transition-colors">
-              {saving ? <><Loader2 size={14} className="animate-spin"/> Saving…</> : <><Save size={14}/> Save Configuration</>}
-            </button>
-          </form>
+      {notice && (
+        <Alert tone={notice.tone} title={notice.title} onDismiss={() => setNotice(null)}>
+          {notice.message}
+        </Alert>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="lg:col-span-2">
+          <Card>
+            <CardHeader
+              title="Examination Window & Slot Structure"
+              description="CSP solver builds candidate time slots strictly within this window."
+              action={
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setForm(DEFAULT_FORM)
+                    setFormErrors({})
+                  }}
+                >
+                  <RotateCcw size={14} aria-hidden="true" /> Reset Defaults
+                </Button>
+              }
+            />
+            <CardBody>
+              <form onSubmit={handleSaveConfig} noValidate className="space-y-4">
+                <Input
+                  label="Academic Session Name"
+                  required
+                  value={form.session_name}
+                  onChange={(e) => setForm({ ...form, session_name: e.target.value })}
+                  error={formErrors.session_name}
+                  placeholder="e.g. Academic Session 2026"
+                />
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <Input
+                    label="First Exam Date"
+                    type="date"
+                    required
+                    value={form.start_date}
+                    onChange={(e) => setForm({ ...form, start_date: e.target.value })}
+                    error={formErrors.start_date}
+                    hint={form.start_date ? `Formatted: ${formatDateDDMMYYYY(form.start_date)}` : undefined}
+                  />
+                  <Input
+                    label="Last Exam Date"
+                    type="date"
+                    required
+                    value={form.end_date}
+                    onChange={(e) => setForm({ ...form, end_date: e.target.value })}
+                    error={formErrors.end_date}
+                    hint={form.end_date ? `Formatted: ${formatDateDDMMYYYY(form.end_date)}` : undefined}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <Input
+                    label="Daily Start Time (IST)"
+                    type="time"
+                    required
+                    value={form.start_time}
+                    onChange={(e) => setForm({ ...form, start_time: e.target.value })}
+                    error={formErrors.start_time}
+                  />
+                  <Input
+                    label="Daily End Time (IST)"
+                    type="time"
+                    required
+                    value={form.end_time}
+                    onChange={(e) => setForm({ ...form, end_time: e.target.value })}
+                    error={formErrors.end_time}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <Input
+                    label="Base Slot Duration (minutes)"
+                    type="number"
+                    min={30}
+                    max={480}
+                    required
+                    value={form.slot_duration}
+                    onChange={(e) => setForm({ ...form, slot_duration: e.target.value })}
+                    error={formErrors.slot_duration}
+                    hint="30–480 min. Individual subject durations are still enforced."
+                  />
+                  <Input
+                    label="Turnaround Break (minutes)"
+                    type="number"
+                    min={0}
+                    max={120}
+                    required
+                    value={form.break_duration}
+                    onChange={(e) => setForm({ ...form, break_duration: e.target.value })}
+                    error={formErrors.break_duration}
+                    hint="Buffer between consecutive examinations in a room."
+                  />
+                </div>
+
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100">
+                  <span className="text-xs text-slate-500">
+                    Total horizon: <strong className="text-slate-800">{examDaysCount} days</strong> &bull;{' '}
+                    <strong className="text-slate-800">{dailySlots.length} daily slots</strong> &bull;{' '}
+                    <strong className="text-slate-800">{examDaysCount * dailySlots.length} date-slot pairs</strong>
+                  </span>
+                  <Button type="submit" loading={savingConfig}>
+                    <Save size={15} aria-hidden="true" /> Save Configuration
+                  </Button>
+                </div>
+              </form>
+            </CardBody>
+          </Card>
         </div>
 
-        {/* Configuration history */}
-        <div className="bg-white rounded-xl border border-slate-200 shadow-sm">
-          <div className="p-4 border-b border-slate-100">
-            <h3 className="font-semibold text-slate-800">Configuration History</h3>
-            <p className="text-xs text-slate-500 mt-0.5">All saved configurations (latest is active)</p>
-          </div>
-          <div className="p-4 space-y-3 max-h-96 overflow-y-auto">
-            {configs?.length === 0 ? (
-              <p className="text-sm text-slate-400 text-center py-8">No configuration saved yet.</p>
-            ) : configs?.map((c, i) => (
-              <div key={c.id} className={`p-3 rounded-lg border ${i === 0 ? 'border-indigo-200 bg-indigo-50' : 'border-slate-100 bg-slate-50'}`}>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="font-semibold text-sm text-slate-800">{c.session_name}</span>
-                  {i === 0 && <span className="text-xs bg-indigo-600 text-white px-2 py-0.5 rounded-full">Active</span>}
-                </div>
-                <div className="grid grid-cols-2 gap-x-4 text-xs text-slate-600">
-                  <span>📅 {formatDateDDMMYYYY(c.start_date)} → {formatDateDDMMYYYY(c.end_date)}</span>
-                  <span>🕐 {c.start_time} – {c.end_time} IST</span>
-                  <span>⏱ Slot: {c.slot_duration} min</span>
-                  <span>☕ Break: {c.break_duration} min</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Fixed-Date / Fixed-Time Exam Constraints */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm">
-        <div className="p-4 border-b border-slate-100 flex items-center gap-2">
-          <Lock size={16} className="text-indigo-600"/>
-          <div>
-            <h3 className="font-semibold text-slate-800">Subject Hard Constraints</h3>
-            <p className="text-xs text-slate-500">Pin an exam to a specific date/time or block a date before solving</p>
-          </div>
-        </div>
-        <div className="p-4 space-y-4">
-          <form onSubmit={handleAddConstraint} className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
-            <div>
-              <label className="text-xs font-semibold text-slate-600 block mb-1">Subject</label>
-              <select value={newConstraint.subject_id}
-                onChange={e => setNewConstraint(c => ({ ...c, subject_id: e.target.value }))}
-                className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
-                {(subjects ?? []).map(s => (
-                  <option key={s.id} value={s.id}>{s.subject_code} — {s.subject_name}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="text-xs font-semibold text-slate-600 block mb-1">Constraint Type</label>
-              <select value={newConstraint.constraint_type}
-                onChange={e => setNewConstraint(c => ({ ...c, constraint_type: e.target.value }))}
-                className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
-                {Object.entries(CONSTRAINT_LABELS).map(([k, lbl]) => (
-                  <option key={k} value={k}>{lbl}</option>
-                ))}
-              </select>
-            </div>
-            {newConstraint.constraint_type === 'preferred_time' ? (
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">Start Time</label>
-                <input type="time" required value={newConstraint.required_time || '08:00'}
-                  onChange={e => setNewConstraint(c => ({ ...c, required_time: e.target.value }))}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-              </div>
+        <Card>
+          <CardHeader
+            title="Generated Daily Slots (IST)"
+            description="Live preview of 24-hour examination windows."
+          />
+          <CardBody className="space-y-3">
+            {dailySlots.length === 0 ? (
+              <Alert tone="warning" title="No valid slots">
+                Check that daily end time minus start time fits at least one slot duration.
+              </Alert>
             ) : (
-              <div>
-                <label className="text-xs font-semibold text-slate-600 block mb-1">Date</label>
-                <input type="date" required value={newConstraint.required_date}
-                  onChange={e => setNewConstraint(c => ({ ...c, required_date: e.target.value }))}
-                  className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
-              </div>
+              <ul className="space-y-2" aria-label="Daily examination time slots">
+                {dailySlots.map((slot, idx) => (
+                  <li
+                    key={`${slot.start}-${slot.end}`}
+                    className="flex items-center justify-between px-3 py-2.5 rounded-md border border-slate-200 bg-slate-50"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <Clock size={14} className="text-slate-500" aria-hidden="true" />
+                      <div>
+                        <p className="text-sm font-medium text-slate-900 tabular-nums">
+                          {slot.start} – {slot.end} IST
+                        </p>
+                        <p className="text-xs text-slate-500">Slot {idx + 1}</p>
+                      </div>
+                    </div>
+                    <Badge tone="neutral" showIcon={false}>
+                      {slot.session}
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
             )}
-            <div>
-              <label className="text-xs font-semibold text-slate-600 block mb-1">Note (optional)</label>
-              <input type="text" placeholder="e.g. Lab availability" value={newConstraint.description}
-                onChange={e => setNewConstraint(c => ({ ...c, description: e.target.value }))}
-                className="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+
+            <div className="pt-2 border-t border-slate-100 text-xs text-slate-500 space-y-1">
+              <div className="flex items-center justify-between">
+                <span>Configured date range</span>
+                <span className="font-medium text-slate-700 tabular-nums">
+                  {formatDateDDMMYYYY(form.start_date)} – {formatDateDDMMYYYY(form.end_date)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>Region / Timezone</span>
+                <span className="font-medium text-slate-700">Asia/Kolkata</span>
+              </div>
             </div>
-            <button type="submit" disabled={addingConstraint || !(subjects?.length)}
-              className="flex items-center justify-center gap-2 py-2 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-sm font-semibold rounded-lg transition-colors">
-              {addingConstraint ? <Loader2 size={14} className="animate-spin"/> : <Plus size={14}/>}
-              Add Rule
-            </button>
+          </CardBody>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader
+          title={
+            <span className="inline-flex items-center gap-1.5">
+              Subject Scheduling Constraints
+              <Tooltip
+                label="How constraints affect CSP domains"
+                text="Hard constraints restrict a subject's CSP domain prior to backtracking search: fixing a date/time or excluding specific dates."
+              />
+            </span>
+          }
+          description="Pin fixed examination dates or block unavailable dates for specific subjects."
+        />
+        <CardBody className="space-y-5">
+          <form onSubmit={handleAddConstraint} noValidate className="grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
+            <div className="md:col-span-3">
+              <Select
+                label="Subject"
+                required
+                value={constraintForm.subject_id}
+                onChange={(e) => setConstraintForm({ ...constraintForm, subject_id: e.target.value })}
+                error={constraintErrors.subject_id}
+              >
+                <option value="">Select subject...</option>
+                {subjects.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.subject_code} — {s.subject_name}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div className="md:col-span-2">
+              <Select
+                label="Rule Type"
+                value={constraintForm.constraint_type}
+                onChange={(e) => setConstraintForm({ ...constraintForm, constraint_type: e.target.value })}
+              >
+                <option value="must_be_on">Must Be On Date</option>
+                <option value="not_on">Block Date</option>
+                <option value="preferred_time">Fixed Start Time</option>
+              </Select>
+            </div>
+            <div className="md:col-span-2">
+              <Input
+                label="Date"
+                type="date"
+                value={constraintForm.required_date}
+                onChange={(e) => setConstraintForm({ ...constraintForm, required_date: e.target.value })}
+                error={constraintErrors.required_date}
+                disabled={constraintForm.constraint_type === 'preferred_time'}
+              />
+            </div>
+            <div className="md:col-span-2">
+              <Input
+                label="Start Time (IST)"
+                type="time"
+                value={constraintForm.required_time}
+                onChange={(e) => setConstraintForm({ ...constraintForm, required_time: e.target.value })}
+                error={constraintErrors.required_time}
+                disabled={constraintForm.constraint_type === 'not_on'}
+              />
+            </div>
+            <div className="md:col-span-2">
+              <Input
+                label="Notes"
+                value={constraintForm.description}
+                onChange={(e) => setConstraintForm({ ...constraintForm, description: e.target.value })}
+                placeholder="Reason (optional)"
+              />
+            </div>
+            <div className="md:col-span-1 md:pt-5">
+              <Button type="submit" loading={savingConstraint} className="w-full">
+                <Plus size={15} aria-hidden="true" /> Add
+              </Button>
+            </div>
           </form>
 
-          {constraintErr && (
-            <p className="text-xs text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">{constraintErr}</p>
+          {constraints.length === 0 ? (
+            <EmptyState
+              icon={ShieldCheck}
+              title="No subject-specific constraints"
+              description="All subjects can be scheduled on any valid date and slot within the session window."
+            />
+          ) : (
+            <TableContainer className="border border-slate-200 rounded-lg">
+              <thead>
+                <tr>
+                  <Th>Subject</Th>
+                  <Th>Rule Type</Th>
+                  <Th>Date (DD-MM-YYYY)</Th>
+                  <Th>Time (IST)</Th>
+                  <Th>Notes</Th>
+                  <Th className="text-right">Action</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {constraints.map((c) => {
+                  const subj = subjectMap.get(c.subject_id)
+                  const meta = CONSTRAINT_LABELS[c.constraint_type] ?? { label: c.constraint_type, tone: 'neutral' }
+                  return (
+                    <tr key={c.id} className="hover:bg-slate-50/60">
+                      <Td className="font-medium text-slate-900">
+                        {subj ? `${subj.subject_code} — ${subj.subject_name}` : `Subject #${c.subject_id}`}
+                      </Td>
+                      <Td>
+                        <Badge tone={meta.tone}>{meta.label}</Badge>
+                      </Td>
+                      <Td className="tabular-nums">
+                        {c.required_date ? formatDateDDMMYYYY(c.required_date) : '—'}
+                      </Td>
+                      <Td className="tabular-nums">
+                        {c.required_time ? `${c.required_time} IST` : '—'}
+                      </Td>
+                      <Td className="text-slate-500">{c.description || '—'}</Td>
+                      <Td className="text-right">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setDeleteTarget(c)}
+                          aria-label={`Delete constraint for ${subj?.subject_code ?? c.subject_id}`}
+                        >
+                          <Trash2 size={14} className="text-red-700" aria-hidden="true" />
+                        </Button>
+                      </Td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </TableContainer>
           )}
+        </CardBody>
+      </Card>
 
-          <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
-            {!(constraints?.length) ? (
-              <p className="text-xs text-slate-400 text-center py-6">No custom subject constraints added.</p>
-            ) : constraints.map(c => {
-              const subj = subjectMap[c.subject_id]
-              return (
-                <div key={c.id} className="flex items-center justify-between px-4 py-3 text-sm bg-white hover:bg-slate-50">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded font-semibold">
-                      {subj ? subj.subject_code : `Subject #${c.subject_id}`}
+      {configs.length > 0 && (
+        <Card>
+          <CardHeader
+            title="Configuration History"
+            description="Previously saved examination session windows (most recent record is active)."
+          />
+          <TableContainer>
+            <thead>
+              <tr>
+                <Th>Session</Th>
+                <Th>Date Window</Th>
+                <Th>Daily Hours (IST)</Th>
+                <Th>Slot / Break</Th>
+                <Th>Saved At</Th>
+                <Th>Status</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {configs.slice(0, 5).map((cfg, idx) => (
+                <tr key={cfg.id} className="hover:bg-slate-50/60">
+                  <Td className="font-medium text-slate-900">{cfg.session_name}</Td>
+                  <Td className="tabular-nums">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Calendar size={13} className="text-slate-400" aria-hidden="true" />
+                      {formatDateDDMMYYYY(cfg.start_date)} – {formatDateDDMMYYYY(cfg.end_date)}
                     </span>
-                    <span className="text-xs font-semibold text-slate-700">
-                      {CONSTRAINT_LABELS[c.constraint_type] ?? c.constraint_type}
-                    </span>
-                    {c.required_date && <span className="text-xs text-slate-600">📅 {formatDateDDMMYYYY(c.required_date)}</span>}
-                    {c.required_time && <span className="text-xs text-slate-600">🕐 {c.required_time} IST</span>}
-                    {c.description && <span className="text-xs text-slate-400">({c.description})</span>}
-                  </div>
-                  <button onClick={() => handleDeleteConstraint(c.id)}
-                    className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors">
-                    <Trash2 size={14}/>
-                  </button>
-                </div>
-              )
-            })}
-          </div>
-        </div>
-      </div>
+                  </Td>
+                  <Td className="tabular-nums">
+                    {cfg.start_time} – {cfg.end_time} IST
+                  </Td>
+                  <Td className="tabular-nums">
+                    {cfg.slot_duration}m / {cfg.break_duration}m
+                  </Td>
+                  <Td className="text-xs text-slate-500 tabular-nums">
+                    {formatDateTimeIST(cfg.updated_at || cfg.created_at)}
+                  </Td>
+                  <Td>
+                    {idx === 0 ? <Badge tone="info">Active</Badge> : <Badge tone="neutral">Archived</Badge>}
+                  </Td>
+                </tr>
+              ))}
+            </tbody>
+          </TableContainer>
+        </Card>
+      )}
 
-      {/* CSP algorithm info */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm">
-        <div className="p-4 border-b border-slate-100">
-          <h3 className="font-semibold text-slate-800">CSP Algorithm Reference</h3>
-          <p className="text-xs text-slate-500 mt-0.5">Configure heuristic toggles on the Generate Timetable page</p>
-        </div>
-        <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-          {[
-            { label: 'MRV Heuristic',    desc: 'Minimum Remaining Values — pick the most constrained exam variable first to reduce search space.', color: 'bg-indigo-50 border-indigo-200', badge: 'bg-indigo-600' },
-            { label: 'Degree Heuristic', desc: 'Tie-break by counting unassigned conflicting exams — prefer exam with most conflicts.', color: 'bg-cyan-50 border-cyan-200', badge: 'bg-cyan-600' },
-            { label: 'LCV Heuristic',    desc: 'Least Constraining Value — assign time/room that eliminates fewest options for neighbours.', color: 'bg-violet-50 border-violet-200', badge: 'bg-violet-600' },
-            { label: 'Forward Checking', desc: 'After each assignment, prune inconsistent values from remaining domains. Backtrack if any domain empties.', color: 'bg-emerald-50 border-emerald-200', badge: 'bg-emerald-600' },
-          ].map(({ label, desc, color, badge }) => (
-            <div key={label} className={`p-4 rounded-xl border ${color}`}>
-              <div className={`w-8 h-8 ${badge} rounded-lg flex items-center justify-center mb-2`}>
-                <Clock size={14} className="text-white"/>
-              </div>
-              <p className="font-semibold text-sm text-slate-800 mb-1">{label}</p>
-              <p className="text-xs text-slate-600 leading-relaxed">{desc}</p>
-            </div>
-          ))}
-        </div>
-      </div>
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Remove Scheduling Constraint"
+        message="Are you sure you want to delete this subject constraint? You will need to re-run the timetable generator for changes to take effect."
+        confirmLabel="Remove Constraint"
+        loading={deletingConstraint}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   )
 }
